@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Canonical converter lifecycle. Generated content is always outside source.
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if (($# < 2)); then
+  printf 'Usage: ./CC <setup|build|stage|test> <mac|linux|win|web> [--builds PATH]\n' >&2
+  exit 64
+fi
+stage="$1"; platform="$2"; shift 2
+case "$stage" in setup|build|stage|test) ;; *) echo "Unknown lifecycle stage: $stage" >&2; exit 64;; esac
+case "$platform" in
+  mac|linux) exec "$root/build/$platform/$stage.sh" "$@" ;;
+  win) exec python3 "$root/build/shared/lifecycle.py" "$stage" win "$@" ;;
+  web) exec python3 "$root/build/shared/lifecycle.py" "$stage" web "$@" ;;
+  *) echo "Unsupported platform: $platform" >&2; exit 64 ;;
+esac

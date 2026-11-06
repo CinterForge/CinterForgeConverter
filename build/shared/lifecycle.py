@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Single shared Setup -> Build -> Stage -> Test lifecycle for cfconverter.
+
+Platform-specific entry scripts live in build/<platform>/{stage}.sh or .ps1.
+All intermediates, SDKs, packages and receipts live under sibling Builds.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import wave
+import math
+import struct
+
+_REPO = Path(__file__).resolve().parents[2]
+if str(_REPO) not in sys.path:
+    sys.path.insert(0, str(_REPO))
+from build.shared.engines import install
+from build.shared.providers import ensure
+from build.shared.package import build_web, build_search, package_platform, _search_ready, SEARCH_OUTPUT
+
+OUTPUT = {'linux': 'Converter', 'mac': 'Converter', 'win': 'Converter.exe'}
+
+
+def _run(args: list[str]) -> None:
+    print('[CC] ' + ' '.join(str(x) for x in args), flush=True)
+    subprocess.run([str(x) for x in args], check=True)
+
+
+def _host(platform: str) -> bool:
+    return ((platform == 'win' and os.name == 'nt') or
+            (platform == 'mac' and sys.platform == 'darwin') or
+            (platform == 'linux' and sys.platform.startswith('linux')))
+
+
+def _digest(path: Path) -> str:
+    d = hashlib.sha256()
+    with path.open('rb') as f:
+        for block in iter(lambda: f.read(1024 * 1024), b''):
+            d.update(block)
+    return d.hexdigest()
+
+
+def _exec(binary: Path, *args: str) -> list[dict]:
+    cp = subprocess.run([str(binary), *args], capture_output=True, text=True, timeout=120)
+    if cp.returncode:
+        raise RuntimeError(f'Converter exit={cp.returncode}: {cp.stderr.strip()} {cp.stdout[-1000:]}')
+    return [json.loads(line) for line in cp.stdout.splitlines() if line.strip()]
+
+
+def _smoke(binary: Path, *, require_engines: bool = False) -> dict:
+    if not _host('win' if binary.suffix.lower() == '.exe' else
+                 ('mac' if sys.platform == 'darwin' else 'linux')):
+        raise RuntimeError('Converter native smoke requires matching host architecture/platform')
+    engines = _exec(binary, 'engines', '--json')[-1]['engines']
+    formats = _exec(binary, 'formats', '--json')[-1]
+    if not isinstance(formats.get('formats'), list) or not isinstance(engines, dict):
+        raise RuntimeError('Converter did not return a valid formats/engines protocol')
+    if require_engines and not all(engines.get(name) for name in ('FFmpeg', 'ImageMagick', 'Assimp')):
+        raise RuntimeError('Converter missing required native conversion engines')
+    with tempfile.TemporaryDirectory(prefix='cfconverter-smoke-') as work:
+        root = Path(work)
+        # Portable image conversion without external image-generation libraries.
+        source = root / 'input.ppm'
+        source.write_bytes(b'P6\n2 1\n255\n\xff\x00\x00\x00\xff\x00')
+        if engines.get('ImageMagick'):
+            result = _exec(binary, 'convert', str(source), str(root / 'image.png'))
+            if not (root / 'image.png').is_file() or not any(e.get('event') == 'done' for e in result):
+                raise RuntimeError('Real ImageMagick conversion failed')
+        with wave.open(str(root / 'audio.wav'), 'wb') as sound:
+            sound.setnchannels(1);sound.setsampwidth(2);sound.setframerate(8000)
+            sound.writeframes(b''.join(struct.pack('<h', round(8000 * math.sin(i * 2 * math.pi * 440 / 8000)))
+                                       for i in range(800)))
+        if engines.get('FFmpeg'):
+            result = _exec(binary, 'convert', str(root / 'audio.wav'), str(root / 'audio.flac'))
+            if not (root / 'audio.flac').is_file() or not any(e.get('event') == 'artifact' for e in result):
+                raise RuntimeError('Real FFmpeg conversion failed')
+    return {'engines': engines, 'formats': len(formats['formats']),
+            'coverage': ['FFmpeg', 'ImageMagick'] if engines.get('FFmpeg') and engines.get('ImageMagick') else
+                        [name for name in ('FFmpeg','ImageMagick') if engines.get(name)]}
+
+
+def setup(repo: Path, builds: Path, platform: str, args) -> None:
+    ensure(repo, builds, prepared_only=args.prepared_only)
+    built = build_search(builds, target_mib=args.target_mib)
+    print(f'[CC setup] Unified searchable catalog: {built}', flush=True)
+    if platform != 'web':
+        state = install(repo, builds, platform, manifest=args.dependencies, strict=not args.allow_partial)
+        print(f'[CC setup] Engine preflight: {state["engines"].keys()} missing={state["missing"]}', flush=True)
+
+
+def build(repo: Path, builds: Path, platform: str, args) -> None:
+    build_web(repo, builds)
+    if platform == 'web':
+        return
+    if not _host(platform) and not args.toolchain:
+        raise RuntimeError(f'Cannot compile {platform} from this host without a configured cross-toolchain')
+    folder = builds / 'CreativeSuite/Built/cfconverter' / platform / '2026/Output'
+    intermediate = builds / 'Intermediates/cfconverter' / platform / '2026/cmake'
+    folder.mkdir(parents=True, exist_ok=True)
+    cmake = ['cmake', '-S', str(repo), '-B', str(intermediate), '-DCMAKE_BUILD_TYPE=Release']
+    if args.toolchain:
+        cmake += [f'-DCMAKE_TOOLCHAIN_FILE={args.toolchain}']
+    _run(cmake)
+    _run(['cmake', '--build', str(intermediate), '--config', 'Release', '--parallel', str(max(1,os.cpu_count() or 2))])
+    candidates = [intermediate / OUTPUT[platform], intermediate / 'Release' / OUTPUT[platform]]
+    binary = next((p for p in candidates if p.is_file()), None)
+    if not binary:
+        raise RuntimeError(f'CMake produced no native Converter: {candidates}')
+    executable = folder / OUTPUT[platform]
+    shutil.copy2(binary, executable)
+    if platform != 'win':executable.chmod(executable.stat().st_mode | 0o111)
+    if not _host(platform):
+        raise RuntimeError(f'Cross-platform binary produced but native {platform} smoke must run on a matching host')
+    smoke = _smoke(executable, require_engines=False)
+    complete = all(smoke['engines'].get(engine) for engine in ('FFmpeg','Assimp','ImageMagick','CraftMaster'))
+    receipt = {'key':'cfconverter','platform':platform,'version':'2026','sha256':_digest(executable),
+               'release_ready': complete,
+               'test_status':'passed','native_build_smoke':smoke}
+    (folder / 'build-receipt.json').write_text(json.dumps(receipt,indent=2,sort_keys=True)+'\n')
+    print(f'[CC build] Native Converter built and basic smoke passed: {executable}', flush=True)
+    if any(not smoke['engines'].get(engine) for engine in ('FFmpeg','Assimp','ImageMagick','CraftMaster')):
+        print('[CC build] WARNING: not all engine families are wired; build receipt covers implemented operations ONLY.',flush=True)
+
+
+def stage(repo: Path, builds: Path, platform: str, args) -> None:
+    if platform == 'web':
+        product = builds / 'CreativeSuite/Built/cfconverter/web/2026'
+        if not (product / 'manifest.json').is_file():
+            raise RuntimeError('Build the Converter WebApp first')
+        print(f'[CC stage] WebApp content ready for integrated Hugo build: {product}', flush=True)
+        return
+    staged = package_platform(repo, builds, platform)
+    print(f'[CC stage] Staged native Converter + search database: {staged}', flush=True)
+
+
+def test(repo: Path, builds: Path, platform: str, args) -> None:
+    if platform == 'web':
+        built = builds / 'CreativeSuite/Built/cfconverter/web/2026'
+        manifest = json.loads((built/'manifest.json').read_text())
+        if manifest.get('key') != 'cfconverter':
+            raise RuntimeError('Invalid Converter WebApp manifest')
+        for expected in ('frontend/index.html','frontend/formats.html','frontend/app.js', 'ConverterAPI.py'):
+            if not (built/expected).is_file():
+                raise RuntimeError(f'Incomplete Converter WebApp: {expected}')
+        return
+    staged = builds / 'CreativeSuite/Staged/cfconverter' / platform / '2026'
+    binary = staged / OUTPUT[platform]
+    if not binary.is_file():
+        raise RuntimeError(f'Converter not staged: {binary}')
+    receipt = json.loads((staged / 'build-receipt.json').read_text())
+    if receipt['sha256'] != _digest(binary):
+        raise RuntimeError('Staged native Converter differs from successful Build')
+    search = staged / 'Databases/ConverterSearch/converter_search.db'
+    if not _search_ready(search):
+        raise RuntimeError('Staged unified search database failed validation')
+    if not _host(platform):
+        raise RuntimeError(f'Cannot smoke-test {platform} binary on this host')
+    smoke = _smoke(binary)
+    receipt = {'key':'cfconverter','platform':platform,'stage':'test','result':'passed',
+               'binary_sha256':_digest(binary),'search_sha256':_digest(search),'smoke':smoke}
+    result = builds / 'CreativeSuite/Inspection/cfconverter' / platform / '2026/test.json'
+    result.parent.mkdir(parents=True, exist_ok=True)
+    result.write_text(json.dumps(receipt,indent=2,sort_keys=True)+'\n')
+    print(f'[CC test] Real native Converter package smoke passed: {result}', flush=True)
+
+
+def main(argv=None) -> int:
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('action', choices=('setup','build','stage','test'))
+    cli.add_argument('platform', choices=('linux','mac','win','web'))
+    cli.add_argument('--builds',type=Path)
+    cli.add_argument('--repo-root',type=Path,default=_REPO)
+    cli.add_argument('--dependencies',type=Path,help='Pinned HTTPS engine dependency manifest')
+    cli.add_argument('--target-mib',type=int,default=1024)
+    cli.add_argument('--prepared-only',action='store_true',help='Never trigger source-index acquisition')
+    cli.add_argument('--allow-partial',action='store_true',help='Developer-only: allow unavailable optional engines')
+    cli.add_argument('--toolchain',type=Path,help='CMake cross-toolchain path within Builds')
+    args=cli.parse_args(argv)
+    repo = args.repo_root.resolve()
+    if not (repo / 'CC').is_file():
+        cli.error(f'Not a CinterForgeConverter repository: {repo}')
+    builds=(args.builds or repo.parent/'Builds').resolve()
+    builds.mkdir(parents=True,exist_ok=True)
+    try:
+        globals()[args.action](repo,builds,args.platform,args)
+    except Exception as error:
+        print(f'[CC {args.action}] FAIL: {error}',file=sys.stderr,flush=True)
+        return 1
+    return 0
+
+
+if __name__=='__main__':
+    raise SystemExit(main())

@@ -1,0 +1,8 @@
+{
+  "schema": "cinterforge.cfconverter.dependencies.v1",
+  "platforms": {
+    "mac": {},
+    "linux": {},
+    "win": {}
+  }
+}

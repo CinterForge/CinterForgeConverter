@@ -316,6 +316,7 @@ static void usage() {
               << "Usage: Converter formats --json\n"
               << "       Converter engines --json\n"
               << "       Converter convert INPUT OUTPUT [--preset PRESET] [--quality high|balanced|small] [--resolution source|1280|1920|3840]\n"
+              << "       Blockify runs in the JavaScript/Babylon.js interface (web/Blockify/index.html)\n"
               << "Stdout emits newline-delimited JSON events during conversion; diagnostics go to stderr.\n";
 }
 int main(int argc, char **argv) {
@@ -329,7 +330,7 @@ int main(int argc, char **argv) {
         std::cout << "{\"key\":\"cfconverter\",\"engines\":{\"FFmpeg\":" << (!engines.ffmpeg.empty()?"true":"false")
             << ",\"ImageMagick\":" << (!engines.magick.empty()?"true":"false")
             << ",\"Assimp\":" << (!engines.assimp.empty()?"true":"false")
-            << ",\"CraftMaster\":false}}" << std::endl;return 0;
+            << ",\"CraftMaster\":false,\"Blockify\":false}}" << std::endl;return 0;
     }
     if(command=="convert") {
         if(argc<4){usage();return 64;}

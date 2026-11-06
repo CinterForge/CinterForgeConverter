@@ -3,13 +3,15 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if (($# < 2)); then
-  printf 'Usage: ./CC <setup|build|stage|test> <mac|linux|win|web> [--builds PATH]\n' >&2
+  printf 'Usage: ./CC <setup|build|stage|test|all> <mac|linux|win|web> [--allow-partial] [--babylon-source DIR] [--builds PATH]\n' >&2
   exit 64
 fi
 stage="$1"; platform="$2"; shift 2
-case "$stage" in setup|build|stage|test) ;; *) echo "Unknown lifecycle stage: $stage" >&2; exit 64;; esac
+case "$stage" in setup|build|stage|test|all) ;; *) echo "Unknown lifecycle stage: $stage" >&2; exit 64;; esac
 case "$platform" in
-  mac|linux) exec "$root/build/$platform/$stage.sh" "$@" ;;
+  mac|linux)
+    if [[ "$stage" == all ]]; then exec python3 "$root/build/shared/lifecycle.py" all "$platform" "$@"; fi
+    exec "$root/build/$platform/$stage.sh" "$@" ;;
   win) exec python3 "$root/build/shared/lifecycle.py" "$stage" win "$@" ;;
   web) exec python3 "$root/build/shared/lifecycle.py" "$stage" web "$@" ;;
   *) echo "Unsupported platform: $platform" >&2; exit 64 ;;

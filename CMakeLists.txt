@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.19)
 project(CinterForgeConverter VERSION 2026 LANGUAGES CXX)
+# Blockify runs in JavaScript/Babylon.js. No duplicate native voxelizer.
 add_executable(Converter src/Converter.cpp)
 target_compile_features(Converter PRIVATE cxx_std_17)
 if(MSVC)

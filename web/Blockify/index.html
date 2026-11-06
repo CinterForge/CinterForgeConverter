@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>CinterForge Converter — Blockify</title>
+<link rel="stylesheet" href="./styles.css"/>
+</head><body>
+<header><div class="brand">CinterForge <strong>Converter</strong></div><span class="edition">Blockify · Babylon.js</span></header>
+<main>
+<section class="controls">
+<h1>Blockify</h1><p>Load a GLB/GLTF asset, voxelize it with the authored JavaScript engine, and export a non-destructive Blockify base.</p>
+<label>3D asset <input id="model" type="file" accept=".glb,.gltf,model/gltf-binary,model/gltf+json"/></label>
+<div class="dimensions"><label>Width (blocks) <input id="width" type="number" min="1" max="64" value="2"/></label><label>Height <input id="height" type="number" min="1" max="64" value="2"/></label><label>Depth <input id="depth" type="number" min="1" max="64" value="2"/></label></div>
+<button id="blockify" type="button">Blockify asset</button><button id="sample" type="button" class="secondary">Demo cube</button>
+<button id="download" type="button" disabled class="secondary">Export Blockify JSON</button>
+<div id="status" role="status">Choose a model or run the demo cube.</div>
+<h2>Other conversion engines</h2>
+<p>FFmpeg · ImageMagick · Assimp — available through the bundled Converter CLI. In the macOS app, choose <strong>Convert with native engine</strong> to select files.</p>
+<button type="button" id="native-convert" class="secondary">Convert with native engine</button>
+<p id="native-status" class="small"></p>
+<h2>CraftMaster</h2><p>Java world reading, map generation and Bedrock writing source is included in this repository. Native integration requires verified LevelDB and other CraftMaster dependencies; unavailable functions are not misrepresented as working.</p>
+</section>
+<section class="viewport"><canvas id="preview" aria-label="3D voxelization preview"></canvas><div class="help">Drag to orbit · Scroll to zoom</div><div id="stats"></div></section>
+</main>
+<script src="../vendor/babylon.js"></script><script src="../vendor/babylonjs.loaders.min.js"></script>
+<script src="../ifplayer/blockify/CIFBlockify.js"></script><script src="./app.js"></script>
+</body></html>

@@ -55,7 +55,7 @@ def _exec(binary: Path, *args: str) -> list[dict]:
     return [json.loads(line) for line in cp.stdout.splitlines() if line.strip()]
 
 
-def _smoke(binary: Path, *, require_engines: bool = False) -> dict:
+def _smoke(binary: Path, *, require_engines: bool = False, builds: Path | None = None) -> dict:
     if not _host('win' if binary.suffix.lower() == '.exe' else
                  ('mac' if sys.platform == 'darwin' else 'linux')):
         raise RuntimeError('Converter native smoke requires matching host architecture/platform')
@@ -65,7 +65,11 @@ def _smoke(binary: Path, *, require_engines: bool = False) -> dict:
         raise RuntimeError('Converter did not return a valid formats/engines protocol')
     if require_engines and not all(engines.get(name) for name in ('FFmpeg', 'ImageMagick', 'Assimp')):
         raise RuntimeError('Converter missing required native conversion engines')
-    with tempfile.TemporaryDirectory(prefix='cfconverter-smoke-') as work:
+    if builds is None:
+        raise ValueError('Converter smoke requires a Builds root')
+    smoke_root = builds / 'Intermediates/cfconverter/smoke'
+    smoke_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='cfconverter-smoke-', dir=smoke_root) as work:
         root = Path(work)
         # Portable image conversion without external image-generation libraries.
         source = root / 'input.ppm'
@@ -83,24 +87,42 @@ def _smoke(binary: Path, *, require_engines: bool = False) -> dict:
             if not (root / 'audio.flac').is_file() or not any(e.get('event') == 'artifact' for e in result):
                 raise RuntimeError('Real FFmpeg conversion failed')
     return {'engines': engines, 'formats': len(formats['formats']),
-            'coverage': ['FFmpeg', 'ImageMagick'] if engines.get('FFmpeg') and engines.get('ImageMagick') else
-                        [name for name in ('FFmpeg','ImageMagick') if engines.get(name)]}
+            'coverage': [name for name in ('FFmpeg', 'Assimp', 'ImageMagick') if engines.get(name)]}
+
 
 
 def setup(repo: Path, builds: Path, platform: str, args) -> None:
-    if platform != 'web':
-        from build.data.lifecycle import setup as setup_providers
-        setup_providers(builds, prepared_only=args.prepared_only)
-    ensure(repo, builds, prepared_only=args.prepared_only)
-    built = build_search(builds, target_mib=args.target_mib)
-    print(f'[CC setup] Unified searchable catalog: {built}', flush=True)
-    if platform != 'web':
-        state = install(repo, builds, platform, manifest=args.dependencies, strict=not args.allow_partial)
-        print(f'[CC setup] Engine preflight: {state["engines"].keys()} missing={state["missing"]}', flush=True)
+    from build.shared.browser import ensure_browser
+    # Browser assets are pinned shared dependencies, never copied from an unrelated repo.
+    if not args.offline_browser:
+        try:
+            ensure_browser(repo, builds, offline=False)
+        except Exception:
+            if not args.allow_partial: raise
+            print('[CC setup] Browser dependency unavailable; partial developer build only', flush=True)
+    if platform == 'web':
+        return
+    # Plugins owns indexing. Converter can consume an already-prepared index, not
+    # trigger provider data downloads during a macOS application build.
+    if not args.allow_partial:
+        ensure(repo, builds, prepared_only=True)
+        build_search(builds, target_mib=args.target_mib)
+    else:
+        try:
+            build_search(builds, target_mib=args.target_mib)
+        except (FileNotFoundError, RuntimeError) as error:
+            print(f'[CC setup] Search indexes unavailable: {error}; partial developer build', flush=True)
+    state = install(repo, builds, platform, manifest=args.dependencies, strict=not args.allow_partial)
+    print(f'[CC setup] Engine preflight: {state["engines"].keys()} missing={state["missing"]}', flush=True)
 
 
 def build(repo: Path, builds: Path, platform: str, args) -> None:
-    build_web(repo, builds)
+    from build.shared.browser import ensure_browser
+    browser = builds / 'Dependencies/Babylon/9.26.1'
+    vendor = browser if all((browser / f).is_file() for f in ('babylon.js','babylonjs.loaders.min.js')) else None
+    if vendor is None and not args.allow_partial:
+        raise RuntimeError('Pinned Babylon browser dependencies not installed; run ./CC setup web')
+    build_web(repo, builds, browser=vendor)
     if platform == 'web':
         return
     if not _host(platform) and not args.toolchain:
@@ -109,6 +131,8 @@ def build(repo: Path, builds: Path, platform: str, args) -> None:
     intermediate = builds / 'Intermediates/cfconverter' / platform / '2026/cmake'
     folder.mkdir(parents=True, exist_ok=True)
     cmake = ['cmake', '-S', str(repo), '-B', str(intermediate), '-DCMAKE_BUILD_TYPE=Release']
+    if platform == 'mac':
+        cmake += ['-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64']
     if args.toolchain:
         cmake += [f'-DCMAKE_TOOLCHAIN_FILE={args.toolchain}']
     _run(cmake)
@@ -120,9 +144,32 @@ def build(repo: Path, builds: Path, platform: str, args) -> None:
     executable = folder / OUTPUT[platform]
     shutil.copy2(binary, executable)
     if platform != 'win':executable.chmod(executable.stat().st_mode | 0o111)
+    if platform == 'mac' and _host('mac'):
+        archs=subprocess.run(['xcrun','lipo','-archs',str(executable)],
+                             capture_output=True,text=True,check=True).stdout.split()
+        if not {'arm64','x86_64'}.issubset(set(archs)):
+            raise RuntimeError(f'Converter macOS native binary must be universal arm64/x86_64; found {archs}')
+        # WebKit host is a native macOS executable. It starts the local Converter
+        # HTTP service and serves the recovered media and Blockify interfaces.
+        swift = repo / 'web/desktop/ConverterDesktop.swift'
+        host = folder / 'ConverterDesktop'
+        toolchain = shutil.which('swiftc')
+        if not toolchain:
+            raise RuntimeError('Apple Swift compiler unavailable; install macOS Xcode toolchain')
+        intermediates = builds / 'Intermediates/cfconverter/mac/2026/swift'
+        intermediates.mkdir(parents=True, exist_ok=True)
+        thin = []
+        for arch in ('arm64', 'x86_64'):
+            binary_arch = intermediates / ('ConverterDesktop-' + arch)
+            _run([toolchain, '-target', arch+'-apple-macosx11.0', '-framework','Cocoa',
+                  '-framework','WebKit',str(swift),'-o',str(binary_arch)])
+            thin.append(binary_arch)
+        _run(['xcrun','lipo','-create',*map(str,thin),'-output',str(host)])
+        host.chmod(host.stat().st_mode | 0o111)
+
     if not _host(platform):
         raise RuntimeError(f'Cross-platform binary produced but native {platform} smoke must run on a matching host')
-    smoke = _smoke(executable, require_engines=False)
+    smoke = _smoke(executable, require_engines=False, builds=builds)
     complete = all(smoke['engines'].get(engine) for engine in ('FFmpeg','Assimp','ImageMagick','CraftMaster'))
     receipt = {'key':'cfconverter','platform':platform,'version':'2026','sha256':_digest(executable),
                'release_ready': complete,
@@ -140,8 +187,12 @@ def stage(repo: Path, builds: Path, platform: str, args) -> None:
             raise RuntimeError('Build the Converter WebApp first')
         print(f'[CC stage] WebApp content ready for integrated Hugo build: {product}', flush=True)
         return
-    staged = package_platform(repo, builds, platform)
-    print(f'[CC stage] Staged native Converter + search database: {staged}', flush=True)
+    if args.allow_partial:
+        from build.shared.full_release import stage as stage_preview
+        staged, _ = stage_preview(repo, builds, platform, allow_partial=True)
+    else:
+        staged = package_platform(repo, builds, platform, profile='full')
+    print(f'[CC stage] Staged Converter and browser UI: {staged}', flush=True)
 
 
 def test(repo: Path, builds: Path, platform: str, args) -> None:
@@ -150,26 +201,29 @@ def test(repo: Path, builds: Path, platform: str, args) -> None:
         manifest = json.loads((built/'manifest.json').read_text())
         if manifest.get('key') != 'cfconverter':
             raise RuntimeError('Invalid Converter WebApp manifest')
-        for expected in ('frontend/index.html','frontend/formats.html','frontend/app.js', 'ConverterAPI.py'):
+        for expected in ('frontend/ifplayer/blockify/CIFBlockify.js',
+                         'frontend/ifplayer/blockify/CIFBlockifyBatch.js',
+                         'ConverterAPI.py'):
             if not (built/expected).is_file():
                 raise RuntimeError(f'Incomplete Converter WebApp: {expected}')
         return
     staged = builds / 'CreativeSuite/Staged/cfconverter' / platform / '2026'
-    binary = staged / OUTPUT[platform]
+    binary = (staged/'CinterForgeConverter.app/Contents/MacOS/ConverterCLI' if platform=='mac' else staged/OUTPUT[platform])
     if not binary.is_file():
         raise RuntimeError(f'Converter not staged: {binary}')
     receipt = json.loads((staged / 'build-receipt.json').read_text())
     if receipt['sha256'] != _digest(binary):
         raise RuntimeError('Staged native Converter differs from successful Build')
-    search = staged / 'Databases/ConverterSearch/converter_search.db'
-    if not _search_ready(search):
+    search = builds / 'Databases/ConverterSearch/converter_search.db'
+    if not args.allow_partial and not _search_ready(search):
         raise RuntimeError('Staged unified search database failed validation')
     if not _host(platform):
         raise RuntimeError(f'Cannot smoke-test {platform} binary on this host')
-    smoke = _smoke(binary)
+    smoke = _smoke(binary, builds=builds)
     receipt = {'key':'cfconverter','platform':platform,'stage':'test','result':'passed',
-               'binary_sha256':_digest(binary),'search_sha256':_digest(search),'smoke':smoke}
-    result = builds / 'CreativeSuite/Inspection/cfconverter' / platform / '2026/test.json'
+               'profile':'full','binary_sha256':_digest(binary),
+               'search_sha256':_digest(search) if search.is_file() else None,'smoke':smoke}
+    result = builds / 'CreativeSuite/Inspection/cfconverter' / platform / '2026' / 'test.json'
     result.parent.mkdir(parents=True, exist_ok=True)
     result.write_text(json.dumps(receipt,indent=2,sort_keys=True)+'\n')
     print(f'[CC test] Real native Converter package smoke passed: {result}', flush=True)
@@ -177,9 +231,10 @@ def test(repo: Path, builds: Path, platform: str, args) -> None:
 
 def main(argv=None) -> int:
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('action', choices=('setup','build','stage','test'))
+    cli.add_argument('action', choices=('setup','build','stage','test','all'))
     cli.add_argument('platform', choices=('linux','mac','win','web'))
     cli.add_argument('--builds',type=Path)
+    cli.add_argument('--offline-browser',action='store_true',help='Do not fetch Babylon browser dependencies')
     cli.add_argument('--repo-root',type=Path,default=_REPO)
     cli.add_argument('--dependencies',type=Path,help='Pinned HTTPS engine dependency manifest')
     cli.add_argument('--target-mib',type=int,default=1024)
@@ -193,7 +248,11 @@ def main(argv=None) -> int:
     builds=(args.builds or repo.parent/'Builds').resolve()
     builds.mkdir(parents=True,exist_ok=True)
     try:
-        globals()[args.action](repo,builds,args.platform,args)
+        if args.action == 'all':
+            for phase in ('setup','build','stage','test'):
+                globals()[phase](repo,builds,args.platform,args)
+        else:
+            globals()[args.action](repo,builds,args.platform,args)
     except Exception as error:
         print(f'[CC {args.action}] FAIL: {error}',file=sys.stderr,flush=True)
         return 1

@@ -55,35 +55,41 @@ def _zip_tree(source: Path, output: Path) -> None:
         pending.unlink(missing_ok=True)
 
 
-def build_web(repo: Path, builds: Path) -> Path:
-    """Copy the authored UI, format browser and standalone Python API to Built."""
+def build_web(repo: Path, builds: Path, *, browser: Path | None = None) -> Path:
+    """Stage the restored MediaEncoder, Blockify and asset-search UI with its local API.
+
+    Installer UI and installers remain owned by CinterForgeOS, not this package.
+    """
     frontend = repo / 'web'
-    for path in ('index.html', 'app.js', 'formats.html'):
-        if not (frontend / path).is_file():
-            raise RuntimeError(f'Missing Converter frontend source: {path}')
-    # Browser-side Blockify/voxelization implementations belong to Converter,
-    # not to the IFPlayer source tree. The one integrated WebApp serves these
-    # classes from /creative-suite/media-encoder/ifplayer/blockify/.
-    for name in ('CIFBlockify.js', 'CIFBlockifyPreview.js',
-                 'CIFBlockifyBatch.js', 'CIFBlockifyMinecraftServer.js'):
+    modules = ('CIFBlockify.js', 'CIFBlockifyPreview.js',
+               'CIFBlockifyBatch.js', 'CIFBlockifyMinecraftServer.js')
+    for name in modules:
         if not (frontend / 'ifplayer' / 'blockify' / name).is_file():
             raise RuntimeError(f'Missing Converter Blockify source: {name}')
-    backend = repo / 'api/converter.py'
+    backend = repo / 'ConverterAPI.py'
     if not backend.is_file():
         raise RuntimeError(f'Missing Converter backend: {backend}')
-    # A Python syntax check is meaningful for the portable bridge.
     compile(backend.read_bytes(), str(backend), 'exec')
     for file in frontend.rglob('*'):
         if file.is_symlink():
             raise RuntimeError(f'Symlink forbidden in Converter source: {file}')
+    has_ui = all((frontend / name).is_file() for name in ('index.html','MediaEncoder/app.js','formats.html'))
     dest = builds / 'CreativeSuite/Built/cfconverter/web' / VERSION
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix='cfconverter-web-') as tmp:
         candidate = Path(tmp) / VERSION
         shutil.copytree(frontend, candidate / 'frontend')
         shutil.copy2(backend, candidate / 'ConverterAPI.py')
+        shutil.copy2(repo / 'ConverterLocalServer.py', candidate / 'ConverterLocalServer.py')
+        if browser is not None:
+            (candidate / 'frontend/vendor').mkdir(parents=True, exist_ok=True)
+            for asset in ('babylon.js', 'babylonjs.loaders.min.js'):
+                shutil.copy2(browser / asset, candidate / 'frontend/vendor' / asset)
         manifest = {'schema': SCHEMA, 'key': KEY, 'version': VERSION,
-                    'frontend': 'frontend', 'backend': 'ConverterAPI.py',
+                    'frontend': 'frontend' if has_ui else None,
+                    'blockify_browser_modules': list(modules),
+                    'standalone_frontend': has_ui,
+                    'backend': 'ConverterAPI.py', 'server': 'ConverterLocalServer.py',
                     'source_files': {file.relative_to(candidate).as_posix(): digest(file)
                                      for file in sorted(candidate.rglob('*')) if file.is_file()}}
         (candidate / 'manifest.json').write_text(json.dumps(manifest, sort_keys=True, indent=2)+'\n')
@@ -99,11 +105,11 @@ def build_web(repo: Path, builds: Path) -> Path:
             raise
         if previous.exists(): shutil.rmtree(previous)
     _zip_tree(dest, builds / f'CreativeSuite/Zipped/CinterForgeConverter-Web-{VERSION}.zip')
-    print(f'[cfconverter] BUILT frontend + Python bridge: {dest}', flush=True)
+    print(f'[cfconverter] BUILT restored Converter UI + local API: {dest}', flush=True)
     return dest
 
 
-def package_platform(repo: Path, builds: Path, platform: str) -> Path:
+def package_platform(repo: Path, builds: Path, platform: str, *, profile: str = 'full') -> Path:
     """Stage a real native Converter executable with a native build/test receipt.
 
     FFmpeg, Assimp, ImageMagick, and CraftMaster Minecraft formats are engines
@@ -112,6 +118,8 @@ def package_platform(repo: Path, builds: Path, platform: str) -> Path:
     """
     if platform not in PLATFORMS:
         raise ValueError(f'Unknown Converter target: {platform}')
+    if profile != 'full':
+        raise ValueError(f'Unknown Converter package profile: {profile}')
     executable = PLATFORMS[platform]
     built = builds / 'CreativeSuite/Built/cfconverter' / platform / VERSION / 'Output'
     binary = built / executable
@@ -137,6 +145,8 @@ def package_platform(repo: Path, builds: Path, platform: str) -> Path:
         raise RuntimeError(f'Invalid native Converter binary format for {platform}: {binary}')
     if platform != 'win' and not binary.stat().st_mode & stat.S_IXUSR:
         raise RuntimeError(f'Converter is not executable: {binary}')
+    if profile != 'full':
+        raise ValueError(f'Unknown Converter package profile: {profile}')
     # Host PATH is permitted for development smoke, not distributable releases.
     # SDK assets must be independently cached and pinned under Builds.
     sdk = builds / 'CreativeSuite/SDKs/cfconverter' / platform

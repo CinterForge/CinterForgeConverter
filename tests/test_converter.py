@@ -37,7 +37,9 @@ def wsgi(route: str, method: str = 'GET', body: bytes = b'', content_type: str =
 
 class ConverterTests(unittest.TestCase):
     def setUp(self):
-        self.t = tempfile.TemporaryDirectory(prefix='cfconverter-test-')
+        temp_root = HERE.parent / 'Builds/Intermediates/cfconverter/tests'
+        temp_root.mkdir(parents=True, exist_ok=True)
+        self.t = tempfile.TemporaryDirectory(prefix='cfconverter-test-', dir=temp_root)
         self.addCleanup(self.t.cleanup)
         self.root = Path(self.t.name)
         self.builds = self.root / 'Builds'
@@ -118,7 +120,7 @@ class ConverterTests(unittest.TestCase):
         self.prepare_search_indexes()
         completed = subprocess.run([str(HERE / 'CC'), 'setup', 'linux',
                                     '--builds', str(self.builds), '--prepared-only',
-                                    '--allow-partial'], capture_output=True, text=True)
+                                    '--allow-partial','--offline-browser'], capture_output=True, text=True)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertTrue(_search_ready(self.builds / 'Databases/ConverterSearch/converter_search.db'))
         self.assertTrue((self.builds / 'CreativeSuite/Zipped/CinterForgeConverter-Search-2026.zip').is_file())
@@ -130,16 +132,16 @@ class ConverterTests(unittest.TestCase):
     def test_cc_setup_does_not_manufacture_absent_search_databases(self):
         completed = subprocess.run([str(HERE / 'CC'), 'setup', 'linux',
                                     '--builds', str(self.builds), '--prepared-only',
-                                    '--allow-partial'], capture_output=True, text=True)
-        self.assertNotEqual(completed.returncode, 0)
-        self.assertIn('source index missing', completed.stderr)
+                                    '--allow-partial','--offline-browser'], capture_output=True, text=True)
+        self.assertEqual(completed.returncode, 0)
+        self.assertIn('Search indexes unavailable', completed.stdout)
         self.assertFalse((self.builds / 'Databases/ConverterSearch/converter_search.db').exists())
 
     @unittest.skipUnless(os.name == 'posix' and __import__('sys').platform.startswith('linux')
                          and shutil.which('cmake') and shutil.which('c++'), 'native Linux compiler unavailable')
     def test_cc_native_linux_compiles_and_smokes_real_converter(self):
         completed = subprocess.run([str(HERE / 'CC'), 'build', 'linux',
-                                    '--builds', str(self.builds)], capture_output=True, text=True)
+                                    '--builds', str(self.builds),'--allow-partial','--offline-browser'], capture_output=True, text=True)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         binary = self.builds / 'CreativeSuite/Built/cfconverter/linux/2026/Output/Converter'
         self.assertTrue(binary.is_file())
@@ -152,14 +154,53 @@ class ConverterTests(unittest.TestCase):
     def test_key_frontend_and_api_zip(self):
         output = build_web(HERE, self.builds)
         self.assertEqual(json.loads((output / 'manifest.json').read_text())['key'], 'cfconverter')
-        self.assertTrue((output / 'frontend/index.html').is_file())
+        self.assertTrue(json.loads((output / 'manifest.json').read_text())['standalone_frontend'])
         for name in ('CIFBlockify.js', 'CIFBlockifyPreview.js',
                      'CIFBlockifyBatch.js', 'CIFBlockifyMinecraftServer.js'):
             self.assertTrue((output / 'frontend/ifplayer/blockify' / name).is_file())
         with zipfile.ZipFile(self.builds / 'CreativeSuite/Zipped/CinterForgeConverter-Web-2026.zip') as archive:
             self.assertIn('2026/ConverterAPI.py', archive.namelist())
-            self.assertIn('2026/frontend/app.js', archive.namelist())
+            self.assertIn('2026/frontend/MediaEncoder/app.js', archive.namelist())
+            self.assertIn('2026/frontend/DataSources/index.html', archive.namelist())
+            self.assertIn('2026/ConverterLocalServer.py', archive.namelist())
             self.assertIn('2026/frontend/ifplayer/blockify/CIFBlockify.js', archive.namelist())
+
+    def test_local_server_serves_restored_ui_and_wires_existing_backend(self):
+        import threading
+        import urllib.request
+        from ConverterLocalServer import serve
+        self.prepare_search_indexes()
+        build_search(self.builds)
+        server = serve(HERE / 'web', self.builds)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f'http://127.0.0.1:{server.server_port}'
+        for path, marker in (('/',b'Media Encoder'),('/MediaEncoder/',b'FFmpeg'),
+                             ('/Blockify/',b'Blockify'),('/DataSources/',b'search-form')):
+            with urllib.request.urlopen(url + path) as response:
+                self.assertEqual(response.status,200)
+                self.assertIn(marker,response.read())
+        with urllib.request.urlopen(url + '/creative-suite/media-encoder/api/search?q=blue&source=pd12m') as response:
+            self.assertEqual(response.status,200)
+            self.assertEqual(json.loads(response.read())['sources'][0]['results'][0]['id'],'pd-one')
+        for disallowed in ('/creative-suite/api/install','/api/install', '/creative-suite/api/download-model'):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(url + disallowed)
+            self.assertEqual(caught.exception.code,404)
+        # DNS-rebinding prevention: wrong Host must never expose local APIs.
+        req=urllib.request.Request(url+'/creative-suite/media-encoder/api/jobs',headers={'Host':'malicious.example'})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(req)
+        self.assertEqual(caught.exception.code,403)
+
+    def test_no_second_native_blockify_engine(self):
+        cpp=(HERE/'src/Converter.cpp').read_text()
+        self.assertNotIn('command=="blockify"',cpp)
+        self.assertTrue((HERE/'web/ifplayer/blockify/CIFBlockify.js').is_file())
+        with self.assertRaisesRegex(ValueError,'Unknown Converter package profile'):
+            package_platform(HERE,self.builds,'linux',profile='blockify')
 
     def test_platform_package_requires_real_binary_and_pass_receipt(self):
         with self.assertRaisesRegex(RuntimeError, 'verified native Converter build'):

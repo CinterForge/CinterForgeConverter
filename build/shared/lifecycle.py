@@ -88,6 +88,9 @@ def _smoke(binary: Path, *, require_engines: bool = False) -> dict:
 
 
 def setup(repo: Path, builds: Path, platform: str, args) -> None:
+    if platform != 'web':
+        from build.data.lifecycle import setup as setup_providers
+        setup_providers(builds, prepared_only=args.prepared_only)
     ensure(repo, builds, prepared_only=args.prepared_only)
     built = build_search(builds, target_mib=args.target_mib)
     print(f'[CC setup] Unified searchable catalog: {built}', flush=True)

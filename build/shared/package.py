@@ -18,6 +18,7 @@ import stat
 import zlib
 from urllib.parse import quote, urlsplit
 import tempfile
+import time
 import zipfile
 
 VERSION = '2026'
@@ -27,10 +28,22 @@ PLATFORMS = {'mac': 'Converter', 'linux': 'Converter', 'win': 'Converter.exe'}
 
 
 def digest(path: Path) -> str:
+    """Hash a file with live byte progress when it is large enough to matter."""
     h = hashlib.sha256()
-    with path.open('rb') as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+    size = path.stat().st_size
+    processed = 0
+    last = time.monotonic()
+    if size >= 128 * 1024 * 1024:
+        print(f'[CC] Verifying SHA-256: {path.name} ({size / 1048576:.1f} MiB)', flush=True)
+    with path.open('rb') as source:
+        while chunk := source.read(4 * 1024 * 1024):
             h.update(chunk)
+            processed += len(chunk)
+            now = time.monotonic()
+            if size >= 128 * 1024 * 1024 and (now - last >= 3 or processed == size):
+                print(f'[CC] SHA-256: {processed / 1048576:.1f} / '
+                      f'{size / 1048576:.1f} MiB ({processed / size:.0%})', flush=True)
+                last = now
     return h.hexdigest()
 
 
@@ -81,6 +94,11 @@ def build_web(repo: Path, builds: Path, *, browser: Path | None = None) -> Path:
         shutil.copytree(frontend, candidate / 'frontend')
         shutil.copy2(backend, candidate / 'ConverterAPI.py')
         shutil.copy2(repo / 'ConverterLocalServer.py', candidate / 'ConverterLocalServer.py')
+        (candidate / 'api').mkdir(exist_ok=True)
+        shutil.copy2(repo / 'api/__init__.py', candidate / 'api/__init__.py')
+        shutil.copy2(repo / 'api/asset_gallery.py', candidate / 'api/asset_gallery.py')
+        (candidate / 'build').mkdir(exist_ok=True)
+        shutil.copy2(repo / 'build/browser-dependencies.json', candidate / 'build/browser-dependencies.json')
         if browser is not None:
             (candidate / 'frontend/vendor').mkdir(parents=True, exist_ok=True)
             for asset in ('babylon.js', 'babylonjs.loaders.min.js'):
@@ -177,8 +195,10 @@ def package_platform(repo: Path, builds: Path, platform: str, *, profile: str = 
         raise RuntimeError('Converter runtime search ZIP/SQLite hash mismatch; rerun cfconverter setup')
     if set(catalog_manifest.get('counts', {})) != set(SEARCH_SOURCES):
         raise RuntimeError('Incomplete Converter search catalog: all nine providers are required in a release')
-    if catalog_zip.stat().st_size > 1024 * 1024 * 1024:
-        raise RuntimeError('Compact search database exceeds 1 GiB ZIP release budget; optimize sources before packaging')
+    # The full Beta 1 database includes every record in all nine prepared indexes.
+    # Its separate ZIP is allowed up to 2048 MiB; never drop providers to fit.
+    if catalog_zip.stat().st_size > 2048 * 1024 * 1024:
+        raise RuntimeError('Complete search database exceeds the 2048 MiB Beta 1 ZIP budget')
     destination = builds / 'CreativeSuite/Staged/cfconverter' / platform / VERSION
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix='cfconverter-backend-') as temp:
@@ -186,7 +206,12 @@ def package_platform(repo: Path, builds: Path, platform: str, *, profile: str = 
         candidate.mkdir()
         shutil.copy2(binary, candidate / executable)
         shutil.copy2(provenance, candidate / 'build-receipt.json')
-        shutil.copy2(repo / 'api/converter.py', candidate / 'ConverterAPI.py')
+        shutil.copy2(repo / 'ConverterAPI.py', candidate / 'ConverterAPI.py')
+        (candidate / 'api').mkdir(exist_ok=True)
+        shutil.copy2(repo / 'api/__init__.py', candidate / 'api/__init__.py')
+        shutil.copy2(repo / 'api/asset_gallery.py', candidate / 'api/asset_gallery.py')
+        (candidate / 'build').mkdir(exist_ok=True)
+        shutil.copy2(repo / 'build/browser-dependencies.json', candidate / 'build/browser-dependencies.json')
         shutil.copytree(sdk / 'Engines', candidate / 'Engines')
         shutil.copy2(sdk_manifest, candidate / 'Engines/manifest.json')
         (candidate / 'Databases/ConverterSearch').mkdir(parents=True)
@@ -225,11 +250,27 @@ SEARCH_SOURCES = {
 SEARCH_OUTPUT = 'Databases/ConverterSearch/converter_search.db'
 
 
-def _search_ready(path: Path) -> bool:
+def _search_ready(path: Path, *, progress: bool = False) -> bool:
     if not path.is_file():
         return False
     try:
         with sqlite3.connect(f'file:{path.resolve().as_posix()}?mode=ro', uri=True) as db:
+            # The first full validation may scan several GiB. Give the user
+            # periodic activity reports rather than silently hanging in SQLite.
+            if progress:
+                began = time.monotonic()
+                last = began
+
+                def report() -> int:
+                    nonlocal last
+                    now = time.monotonic()
+                    if now - last >= 5:
+                        print(f'[cfconverter setup] Validating SQLite: '
+                              f'{now - began:.0f}s elapsed', flush=True)
+                        last = now
+                    return 0
+
+                db.set_progress_handler(report, 100_000)
             meta = dict(db.execute('SELECT key,value FROM meta'))
             return (meta.get('schema') == SEARCH_SCHEMA and meta.get('complete') == '1'
                     and int(meta.get('count', '-1')) > 0
@@ -310,7 +351,72 @@ def _source_rows(provider: str, db: sqlite3.Connection):
                        src or url, url, '', '', '', svg if provider == 'openclipart' else None)
 
 
-def build_search(builds: Path, *, providers=None, target_mib: int = 1024) -> Path:
+
+
+def _search_header_ready(path: Path) -> bool:
+    """Read minimal metadata when an already-SHA-verified file is unchanged.
+
+    The filesystem fingerprint is authoritative only for detecting change. A
+    new or modified database must still pass the full integrity/SHA checks.
+    """
+    try:
+        with sqlite3.connect(f'file:{path.resolve().as_posix()}?mode=ro', uri=True) as db:
+            meta = dict(db.execute('SELECT key,value FROM meta'))
+            return (meta.get('schema') == SEARCH_SCHEMA and meta.get('complete') == '1'
+                    and int(meta.get('count', '0')) > 0
+                    and {name for (name,) in db.execute('SELECT name FROM providers')}
+                        == set(SEARCH_SOURCES))
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+
+
+def _search_reuse_fingerprint(database: Path, catalog_zip: Path, inputs: dict) -> dict:
+    """A cheap change detector *after* the initial SHA-256 validation.
+
+    File identity, size and nanosecond mtimes detect normal changes without
+    re-reading 5+ GiB on every Setup. This is not a substitute for an explicit
+    integrity audit if the filesystem cannot be trusted.
+    """
+    def identity(path: Path) -> list[int]:
+        stat = path.stat()
+        return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+    return {'database': identity(database), 'archive': identity(catalog_zip),
+            'providers': {name: identity(path) for name, path in inputs.items()}}
+
+
+def _write_search_reuse_receipt(path: Path, *, fingerprint: dict, sha256: str) -> None:
+    """Write only after the catalog hash is proven, replacing atomically."""
+    pending = path.with_suffix('.json.tmp')
+    try:
+        pending.write_text(json.dumps({'schema': 'converter-search-reuse-v1',
+                                       'fingerprint': fingerprint,
+                                       'sha256': sha256}, sort_keys=True) + '\n')
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def _zip_search_with_progress(source: Path, archive: zipfile.ZipFile) -> None:
+    """Compress the actual SQLite database with live input-byte progress."""
+    size = source.stat().st_size
+    copied = 0
+    last_report = time.monotonic()
+    name = 'ConverterSearch/converter_search.db'
+    info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+    info.compress_type = zipfile.ZIP_DEFLATED
+    print(f'[cfconverter setup] Compressing SQLite: {size / 1048576:.1f} MiB input', flush=True)
+    with source.open('rb') as reader, archive.open(info, 'w', force_zip64=True) as writer:
+        while chunk := reader.read(4 * 1024 * 1024):
+            writer.write(chunk)
+            copied += len(chunk)
+            now = time.monotonic()
+            if now - last_report >= 3 or copied == size:
+                print(f'[cfconverter setup] ZIP: {copied / 1048576:.1f} / '
+                      f'{size / 1048576:.1f} MiB ({copied / size:.0%})', flush=True)
+                last_report = now
+
+
+def build_search(builds: Path, *, providers=None, target_mib: int = 2048) -> Path:
     """Build a single compact read-only runtime DB from existing source indexes.
 
     No source index is altered. Every requested provider must exist; a missing
@@ -327,10 +433,51 @@ def build_search(builds: Path, *, providers=None, target_mib: int = 1024) -> Pat
     missing = [str(path) for path in inputs.values() if not path.is_file()]
     if missing:
         raise FileNotFoundError('Converter Setup requires prepared source indexes: ' + '; '.join(missing))
+    # Avoid rebuilding a multi-gigabyte FTS catalog on every normal Setup.
+    # The separate distribution ZIP is a receipt for the exact live SQLite.
+    # Producer indexes newer than the catalog invalidate this cheap reuse path.
+    destination = builds / SEARCH_OUTPUT
+    catalog_zip = builds / f'CreativeSuite/Zipped/CinterForgeConverter-Search-{VERSION}.zip'
+    reuse_receipt = destination.with_suffix('.reuse.json')
+    print('[cfconverter setup] Checking reusable search catalog...', flush=True)
+    if destination.is_file() and catalog_zip.is_file():
+        try:
+            with zipfile.ZipFile(catalog_zip) as catalog_archive:
+                receipt = json.loads(catalog_archive.read('ConverterSearch/manifest.json'))
+            exact_providers = set(receipt.get('counts', {})) == set(providers)
+            inputs_unchanged = all(source.stat().st_mtime_ns <= destination.stat().st_mtime_ns
+                                   for source in inputs.values())
+            within_budget = catalog_zip.stat().st_size <= target_mib * 1024 * 1024
+            if receipt.get('schema') == SEARCH_SCHEMA and exact_providers and inputs_unchanged and within_budget:
+                fingerprint = _search_reuse_fingerprint(destination, catalog_zip, inputs)
+                valid_receipt = False
+                if reuse_receipt.is_file():
+                    cache = json.loads(reuse_receipt.read_text())
+                    valid_receipt = (cache.get('schema') == 'converter-search-reuse-v1'
+                                     and cache.get('fingerprint') == fingerprint
+                                     and cache.get('sha256') == receipt.get('sha256'))
+                if not valid_receipt:
+                    # Existing first-time installs get a one-time full-file
+                    # integrity verification, not another 13M-row FTS rebuild.
+                    print('[cfconverter setup] Verifying existing SQLite SHA-256 '
+                          '(one-time cache initialization)...', flush=True)
+                    valid_receipt = (_search_ready(destination, progress=True)
+                                     and receipt.get('sha256') == digest(destination))
+                    if valid_receipt:
+                        _write_search_reuse_receipt(reuse_receipt,
+                                                    fingerprint=fingerprint,
+                                                    sha256=receipt['sha256'])
+                if valid_receipt and _search_header_ready(destination):
+                    print(f'[cfconverter setup] Reusing verified unified catalog: {destination} '
+                          f'({catalog_zip.stat().st_size / 1048576:.1f} MiB ZIP)', flush=True)
+                    return destination
+        except (OSError, KeyError, ValueError, zipfile.BadZipFile, json.JSONDecodeError):
+            pass  # Continue with a safe rebuild, preserving the last good catalog.
     intermediate = builds / 'Intermediates/cfconverter/search'
     intermediate.mkdir(parents=True, exist_ok=True)
     destination = builds / SEARCH_OUTPUT
     destination.parent.mkdir(parents=True, exist_ok=True)
+    print('[cfconverter setup] Source indexes changed; generating unified catalog...', flush=True)
     with tempfile.TemporaryDirectory(prefix='search-', dir=intermediate) as temporary:
         working = Path(temporary) / 'converter_search.db'
         db = sqlite3.connect(working)
@@ -383,8 +530,11 @@ def build_search(builds: Path, *, providers=None, target_mib: int = 1024) -> Pat
                     suffix += '#' + parsed.fragment
                 return bases[prefix], suffix
 
+            start_time = time.monotonic()
             for provider_id, provider in enumerate(providers, 1):
                 source = inputs[provider]
+                print(f'[cfconverter setup] Indexing {provider_id}/{len(providers)}: {provider}', flush=True)
+                last_index_report = time.monotonic()
                 with sqlite3.connect(f'file:{source.resolve().as_posix()}?mode=ro', uri=True) as upstream:
                     upstream.execute('PRAGMA query_only=ON')
                     batched = []
@@ -414,6 +564,11 @@ def build_search(builds: Path, *, providers=None, target_mib: int = 1024) -> Pat
                             if payloads:
                                 db.executemany('INSERT INTO svg_payloads VALUES(?,?)', payloads)
                             batched.clear(); fts.clear(); payloads.clear()
+                            now = time.monotonic()
+                            if now - last_index_report >= 3:
+                                print(f'[cfconverter setup] {provider}: {count:,} rows, '
+                                      f'{ordinal:,} total ({now - start_time:.0f}s)', flush=True)
+                                last_index_report = now
                     if batched:
                         db.executemany('INSERT INTO assets VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)', batched)
                         db.executemany('INSERT INTO asset_fts(rowid,title,description,tags) VALUES(?,?,?,?)', fts)
@@ -426,7 +581,26 @@ def build_search(builds: Path, *, providers=None, target_mib: int = 1024) -> Pat
                 db.commit()
                 print(f'[cfconverter setup] {provider}: {count:,} search records', flush=True)
             db.execute("INSERT INTO asset_fts(asset_fts,rank) VALUES('rank', 'bm25(1.0,0.6,0.3)')")
-            db.execute("INSERT INTO asset_fts(asset_fts) VALUES('optimize')")
+            print('[cfconverter setup] Optimizing full-text index (SQLite FTS5)...', flush=True)
+            optimization_started = time.monotonic()
+            last_optimization_report = optimization_started
+
+            def optimization_progress() -> int:
+                nonlocal last_optimization_report
+                now = time.monotonic()
+                if now - last_optimization_report >= 5:
+                    print(f'[cfconverter setup] Optimizing FTS5: '
+                          f'{now - optimization_started:.0f}s elapsed', flush=True)
+                    last_optimization_report = now
+                return 0
+
+            db.set_progress_handler(optimization_progress, 100_000)
+            try:
+                db.execute("INSERT INTO asset_fts(asset_fts) VALUES('optimize')")
+            finally:
+                db.set_progress_handler(None, 0)
+            print(f'[cfconverter setup] FTS5 optimized '
+                  f'in {time.monotonic() - optimization_started:.1f}s', flush=True)
             db.executemany('INSERT INTO meta(key,value) VALUES(?,?)', [
                 ('schema', SEARCH_SCHEMA), ('complete', '1'), ('count', str(ordinal)),
                 ('providers', json.dumps(counts, sort_keys=True)),
@@ -441,30 +615,32 @@ def build_search(builds: Path, *, providers=None, target_mib: int = 1024) -> Pat
                 raise RuntimeError('Unified search SQLite integrity check failed')
         if not _search_ready(working):
             raise RuntimeError('Unified search database was not complete')
-        # A checked, immutable SQLite file is safe to rename atomically. No
-        # deletion of provider indexes, caches or training data.
-        working.replace(destination)
-    zip_dest = builds / f'CreativeSuite/Zipped/CinterForgeConverter-Search-{VERSION}.zip'
-    manifest = {'schema': SEARCH_SCHEMA, 'version': VERSION, 'counts': counts,
-                'sha256': digest(destination), 'sqlite_bytes': destination.stat().st_size,
-                'target_zip_mib': target_mib}
-    zip_dest.parent.mkdir(parents=True, exist_ok=True)
-    partial = zip_dest.with_suffix('.zip.partial')
-    try:
-        with zipfile.ZipFile(partial, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9,
-                             allowZip64=True) as z:
-            z.write(destination, 'ConverterSearch/converter_search.db', compress_type=zipfile.ZIP_DEFLATED)
-            z.writestr('ConverterSearch/manifest.json', json.dumps(manifest, indent=2, sort_keys=True) + '\n')
-        partial.replace(zip_dest)
-    finally:
-        partial.unlink(missing_ok=True)
-    zip_mib = zip_dest.stat().st_size / (1024 * 1024)
+        # Validate BOTH artifacts and the requested compact-size budget BEFORE
+        # replacing a previously successful deployed search database.
+        zip_dest = builds / f'CreativeSuite/Zipped/CinterForgeConverter-Search-{VERSION}.zip'
+        manifest = {'schema': SEARCH_SCHEMA, 'version': VERSION, 'counts': counts,
+                    'sha256': digest(working), 'sqlite_bytes': working.stat().st_size,
+                    'target_zip_mib': target_mib}
+        zip_dest.parent.mkdir(parents=True, exist_ok=True)
+        partial = zip_dest.with_suffix('.zip.partial')
+        try:
+            with zipfile.ZipFile(partial, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9,
+                                 allowZip64=True) as z:
+                _zip_search_with_progress(working, z)
+                z.writestr('ConverterSearch/manifest.json', json.dumps(manifest, indent=2, sort_keys=True) + '\n')
+            zip_mib = partial.stat().st_size / (1024 * 1024)
+            if zip_mib > target_mib:
+                raise RuntimeError(f'Unified search ZIP {zip_mib:.1f} MiB exceeds the configured {target_mib} MiB budget; previous catalog preserved')
+            working.replace(destination)
+            partial.replace(zip_dest)
+            _write_search_reuse_receipt(reuse_receipt,
+                                        fingerprint=_search_reuse_fingerprint(destination, zip_dest, inputs),
+                                        sha256=manifest['sha256'])
+        finally:
+            partial.unlink(missing_ok=True)
     print(f'[cfconverter setup] unified search DB={destination} '
           f'rows={ordinal:,} sqlite={destination.stat().st_size / 1048576:.1f} MiB '
           f'ZIP={zip_mib:.1f} MiB target={target_mib} MiB', flush=True)
-    if zip_mib > target_mib:
-        print('[cfconverter setup] WARNING: compact search ZIP exceeds target; '
-              'evaluate actual provider sizes before release', flush=True)
     return destination
 
 def main() -> int:
@@ -472,7 +648,7 @@ def main() -> int:
     parser.add_argument('action', choices=['web', 'platform', 'setup'])
     parser.add_argument('--platform', choices=sorted(PLATFORMS))
     parser.add_argument('--providers', nargs='+', choices=tuple(SEARCH_SOURCES), help='Explicit source subset for testing; default requires every provider')
-    parser.add_argument('--target-mib', type=int, default=1024)
+    parser.add_argument('--target-mib', type=int, default=2048)
     parser.add_argument('--repo-root', type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument('--builds', type=Path)
     args = parser.parse_args()

@@ -1,0 +1,63 @@
+Builds
+
+*__pycache__*
+*.python-version
+*.log
+*xcuserdata*
+*.sitemap*
+*.hugo_build*
+*public_html*
+*_Debug.log
+token.json
+*/.pyenv/*
+# Ignore the Cinter.code-workspace file, which may contain user-specific settings and paths
+CinterForge.code-workspace 
+CinterForgeWebApp/resources/_gen*
+CinterForgeServer/libs/build*
+CinterForgeServer/libs/dist*
+CinterForgeServer/cfenv/*
+CinterForgeServer/build*
+CinterForgeServer/dist*
+CinterForgeServer/*env/*
+
+
+
+CinterForgeWebApp/static/Assets/CraftMaster/26.1/assets/*
+CinterForgeWebApp/static/Assets/CraftMaster/BlockMappings/wiki_xlsx_official_first_filtered/_html_cache_api
+CinterForgeWebApp/static/Assets/CraftMaster/BlockMappings/wiki_xlsx_official_first_filtered/pages
+
+
+CinterForgeServer/cf/build_cinterforge/rag/minecraft/libraries/*
+CinterForgeServer/cf/build_cinterforge/rag/minecraft/logs/*
+CinterForgeServer/cf/build_cinterforge/rag/minecraft/versions/*
+
+# Ignore all generated RAG content under Plugin templates
+CinterForgePlugins/Templates/CONV-PTCG/RAG/*
+CinterForgePlugins/Templates/CONV-SCRY/RAG/*
+CinterForgePlugins/Templates/CONV-YGDB/RAG/*
+CinterForgePlugins/Templates/CONV-CINTER/RAG/*
+CinterForgePlugins/Templates/CONV-HOPE/RAG/*
+
+# Ignore generated CraftMaster runtime RAG files
+CinterForgePlugins/Templates/CONV-CRFT/RAG/*
+
+
+*.vs*
+*.DS_Store
+*/.venv_*
+*.derived*
+
+CinterForgePlugins/Assistants/*/Data/RAG/**
+
+CinterForgePlugins/Assistants/Lagomorph Assistant/**
+# CinterForgeSteam: developer-specific and generated artifacts
+/CinterForgeSteam/DerivedData/
+/CinterForgeSteam/libzip/xcode/build/
+/CinterForgeSteam/**/xcuserdata/
+/CinterForgeSteam/*.vcxproj.user
+/CinterForgeSteam/*.vcxproj.*.user
+/CinterForgeSteam/.vs/
+/CinterForgeSteam/x64/
+/CinterForgeSteam/win64/
+/CinterForgeSteam/build/
+/CinterForgeSteam/packages/

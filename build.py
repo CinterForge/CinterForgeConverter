@@ -151,8 +151,8 @@ def package_platform(repo: Path, builds: Path, platform: str) -> Path:
         raise RuntimeError('Converter runtime search ZIP/SQLite hash mismatch; rerun cfconverter setup')
     if set(catalog_manifest.get('counts', {})) != set(SEARCH_SOURCES):
         raise RuntimeError('Incomplete Converter search catalog: all nine providers are required in a release')
-    if catalog_zip.stat().st_size > 1024 * 1024 * 1024:
-        raise RuntimeError('Compact search database exceeds 1 GiB ZIP release budget; optimize sources before packaging')
+    if catalog_zip.stat().st_size > 2048 * 1024 * 1024:
+        raise RuntimeError('Complete search database exceeds the 2048 MiB Beta 1 ZIP budget')
     destination = builds / 'CreativeSuite/Staged/cfconverter' / platform / VERSION
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix='cfconverter-backend-') as temp:
@@ -282,7 +282,7 @@ def _source_rows(provider: str, db: sqlite3.Connection):
                        src or url, url, '', '', '', svg if provider == 'openclipart' else None)
 
 
-def build_search(builds: Path, *, providers=None, target_mib: int = 1024) -> Path:
+def build_search(builds: Path, *, providers=None, target_mib: int = 2048) -> Path:
     """Build a single compact read-only runtime DB from existing source indexes.
 
     No source index is altered. Every requested provider must exist; a missing
@@ -444,7 +444,7 @@ def main() -> int:
     parser.add_argument('action', choices=['web', 'platform', 'setup'])
     parser.add_argument('--platform', choices=sorted(PLATFORMS))
     parser.add_argument('--providers', nargs='+', choices=tuple(SEARCH_SOURCES), help='Explicit source subset for testing; default requires every provider')
-    parser.add_argument('--target-mib', type=int, default=1024)
+    parser.add_argument('--target-mib', type=int, default=2048)
     parser.add_argument('--repo-root', type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument('--builds', type=Path)
     args = parser.parse_args()

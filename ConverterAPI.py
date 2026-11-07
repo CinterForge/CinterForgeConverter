@@ -82,6 +82,169 @@ def _draft_root(environ: dict) -> Path:
     return Path(builds).resolve() / 'Intermediates/Packs/ConverterImports'
 
 
+
+
+def _import_spreadsheet(environ: dict) -> dict:
+    """Explicit CSV import: validate before atomically updating project data.
+
+    The original sheet is retained under a content-addressed backup name.
+    Missing or unsafe models do not invalidate a legitimate authoring plan;
+    they remain unprocessed until they are provisioned into Builds/Assets.
+    """
+    from api.asset_gallery import content_pack_plan
+    builds = environ.get('cfconverter.builds_root')
+    if not builds:
+        raise RuntimeError('Spreadsheet import requires a designated Builds root')
+    if not str(environ.get('CONTENT_TYPE', '')).startswith('text/csv'):
+        raise ValueError('Export your spreadsheet as UTF-8 CSV before importing')
+    try:
+        length = int(environ.get('CONTENT_LENGTH', '0'))
+    except (ValueError, TypeError) as exc:
+        raise ValueError('Invalid spreadsheet upload length') from exc
+    if not 0 < length <= 4 * 1024 * 1024:
+        raise ValueError('Spreadsheet CSV must be 1 byte to 4 MiB')
+    raw = environ['wsgi.input'].read(length)
+    if len(raw) != length:
+        raise ValueError('Incomplete spreadsheet upload')
+    try:
+        raw.decode('utf-8-sig')
+    except UnicodeDecodeError as exc:
+        raise ValueError('Spreadsheet must be UTF-8 CSV') from exc
+    builds_root = Path(builds).resolve()
+    destination = builds_root / 'Assets/ContentPacks/assets/AssetMigration.csv'
+    if any(part.is_symlink() for part in (destination.parent, *destination.parent.parents)
+           if part != builds_root and part.is_relative_to(builds_root)):
+        raise ValueError('ContentPacks project directory must not be a symlink')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if not destination.parent.resolve().is_relative_to(builds_root):
+        raise ValueError('ContentPacks project escapes Builds')
+    if destination.is_symlink():
+        raise ValueError('Refusing to replace symlinked spreadsheet')
+    temporary = destination.with_name('AssetMigration.csv.partial')
+    if temporary.exists():
+        raise RuntimeError('A previous spreadsheet import needs reconciliation')
+    try:
+        temporary.write_bytes(raw)
+        plan = content_pack_plan(Path(builds), spreadsheet_path=temporary)
+        if destination.is_file() and destination.read_bytes() == raw:
+            return {'ok': True, 'changed': False, 'total': plan['total'],
+                    'available': plan['available'], 'missing': plan['missing']}
+        if destination.is_file():
+            old_hash = hashlib.sha256(destination.read_bytes()).hexdigest()[:16]
+            backup = destination.with_name(f'AssetMigration.backup-{old_hash}.csv')
+            if backup.is_symlink():
+                raise RuntimeError('Refusing symlinked spreadsheet backup')
+            if backup.exists() and backup.read_bytes() != destination.read_bytes():
+                raise RuntimeError('Spreadsheet backup filename conflict')
+            if not backup.exists():
+                shutil.copy2(destination, backup)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return {'ok': True, 'changed': True, 'total': plan['total'],
+            'available': plan['available'], 'missing': plan['missing']}
+
+
+def _content_pack_row(environ: dict, uci: str) -> dict:
+    """Resolve identity from the authored CSV, never from browser-supplied paths."""
+    from api.asset_gallery import content_pack_plan
+    builds = environ.get('cfconverter.builds_root')
+    if not builds:
+        raise RuntimeError('Content Pack authoring requires a designated Builds root')
+    rows = content_pack_plan(Path(builds))['rows']
+    row = next((entry for entry in rows if entry['uci'] == uci), None)
+    if row is None:
+        raise ValueError('Unknown ContentPacks spreadsheet UCI')
+    return row
+
+
+def _project_receipt(row: dict) -> dict:
+    """Provenance retained across Converter authoring and Plugins review."""
+    return {name: row[name] for name in ('uci', 'line', 'name', 'pack_name', 'command_name',
+                                        'minecraft_name', 'source_path', 'source_format', 'resolution', 'kind')}
+
+
+def _solid_draft(environ: dict) -> dict:
+    """Preserve a spreadsheet's resolution-zero GLB without voxelizing it.
+
+    This is an immutable *authoring* source archive, not an installed Pack.
+    GLTF with external buffers/textures needs separate dependency handling.
+    """
+    from api.asset_gallery import resolve_library_asset
+    try:
+        length = int(environ.get('CONTENT_LENGTH', '0'))
+    except (ValueError, TypeError) as exc:
+        raise ValueError('Invalid solid authoring request length') from exc
+    if not 0 < length <= 4096:
+        raise ValueError('Solid authoring request exceeds 4 KiB')
+    body = json.loads(environ['wsgi.input'].read(length))
+    if not isinstance(body, dict) or not isinstance(body.get('uci'), str):
+        raise ValueError('Solid authoring requires a spreadsheet UCI')
+    row = _content_pack_row(environ, body['uci'])
+    if row['kind'] != 'solid':
+        raise ValueError('Use JavaScript Blockify for this spreadsheet asset')
+    if row['source_format'] != 'glb':
+        raise ValueError('A solid GLTF may reference external files; convert it to GLB first')
+    source = resolve_library_asset(environ['cfconverter.builds_root'], row['source_path'])
+    if not source.is_file():
+        raise FileNotFoundError(f'ContentPacks source model not available: {row["source_path"]}')
+    if source.stat().st_size > 256 * 1024 * 1024:
+        raise ValueError('Solid GLB exceeds the 256 MiB Pack authoring limit')
+    source_hash = hashlib.sha256()
+    with source.open('rb') as reader:
+        while part := reader.read(1024 * 1024):
+            source_hash.update(part)
+    with source.open('rb') as reader:
+        header = reader.read(12)
+    if (len(header) != 12 or header[:4] != b'glTF'
+            or int.from_bytes(header[4:8], 'little') != 2
+            or int.from_bytes(header[8:12], 'little') != source.stat().st_size):
+        raise ValueError('Solid input is not a complete GLB v2 file')
+    root = _draft_root(environ)
+    root.mkdir(parents=True, exist_ok=True)
+    identifier = uuid4().hex
+    pack = {'schema': 'cinterforge.pack.v1', 'pack_id': 'ConverterDraft-' + identifier,
+            'display_name': row['minecraft_name'] or row['name'], 'status': 'authoring',
+            'publishable': False, 'producer': 'CinterForgeConverter',
+            'owner': 'CinterForgePlugins', 'cards': [],
+            'requires_plugins_build_stage_test': True,
+            'project': _project_receipt(row),
+            'payload': {'solid': 'Solid/source.glb', 'provenance': 'Source/provenance.json'}}
+    provenance = {'provider': 'shared-assets', 'asset_id': row['uci'],
+                  'source_name': row['name'], 'source_path': row['source_path'],
+                  'license': '', 'creator': '', 'rights_review_required': True}
+    files = {'pack.json': json.dumps(pack, indent=2, sort_keys=True).encode(),
+             'Source/provenance.json': json.dumps(provenance, indent=2, sort_keys=True).encode()}
+    manifest = {'schema': 'cinterforge.converter.pack-draft.v1', 'status': 'authoring',
+                'publishable': False, 'files': {key: hashlib.sha256(data).hexdigest()
+                                                  for key, data in sorted(files.items())}}
+    manifest['files']['Solid/source.glb'] = source_hash.hexdigest()
+    files['source-manifest.json'] = json.dumps(manifest, indent=2, sort_keys=True).encode()
+    destination = root / (identifier + '.zip')
+    temporary = root / (identifier + '.partial')
+    try:
+        with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for name, data in sorted(files.items()):
+                archive.writestr(name, data)
+            archive.write(source, 'Solid/source.glb')
+        # Detect a source modified during ZIP creation; do not publish a draft
+        # whose recorded hash differs from its actual GLB member.
+        copied_hash = hashlib.sha256()
+        with zipfile.ZipFile(temporary) as checked:
+            with checked.open('Solid/source.glb') as copied:
+                while chunk := copied.read(1024 * 1024):
+                    copied_hash.update(chunk)
+        if copied_hash.hexdigest() != source_hash.hexdigest():
+            raise RuntimeError('Solid source changed while preparing Pack draft')
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return {'id': identifier, 'status': 'authoring', 'publishable': False,
+            'kind': 'solid', 'uci': row['uci'], 'pack_name': row['pack_name'],
+            'download': '/creative-suite/media-encoder/api/blockify/draft/' + identifier,
+            'bytes': destination.stat().st_size}
+
+
 def _draft_json(environ: dict) -> dict:
     """Validate an authored JS Blockify result before writing it to Builds.
 
@@ -135,7 +298,23 @@ def _draft_json(environ: dict) -> dict:
             raise ValueError('Invalid PNG preview')
     else:
         png = b''
-    return {'blockify': blockify, 'provenance': provenance, 'preview': png}
+    project = None
+    if body.get('project') is not None:
+        if not isinstance(body['project'], dict):
+            raise ValueError('Invalid spreadsheet project identity')
+        uci = body['project'].get('uci')
+        if not isinstance(uci, str):
+            raise ValueError('Spreadsheet draft requires UCI')
+        row = _content_pack_row(environ, uci)
+        if row['kind'] != 'blockify':
+            raise ValueError('Use solid authoring for resolution-zero models')
+        if not row['available']:
+            raise FileNotFoundError('Spreadsheet source model was not provisioned')
+        project = _project_receipt(row)
+        provenance.update({'provider': 'shared-assets', 'asset_id': row['uci'],
+                           'title': row['minecraft_name'] or row['name'],
+                           'source_name': row['source_path'], 'source_url': ''})
+    return {'blockify': blockify, 'provenance': provenance, 'preview': png, 'project': project}
 
 
 def _create_draft(environ: dict) -> dict:
@@ -148,6 +327,7 @@ def _create_draft(environ: dict) -> dict:
             'display_name': title, 'status':'authoring', 'publishable':False,
             'producer':'CinterForgeConverter', 'owner':'CinterForgePlugins',
             'cards':[], 'requires_plugins_build_stage_test':True,
+            **({'project': payload['project']} if payload['project'] else {}),
             'payload':{'blockify':'Blockify/base.blockify.json',
                        'provenance':'Source/provenance.json',
                        'preview':'Preview/preview.png' if payload['preview'] else None}}
@@ -175,7 +355,15 @@ def _create_draft(environ: dict) -> dict:
 
 
 def _search_db(environ: dict) -> Path:
-    """Resolve a staged, bundled catalog, never download at runtime."""
+    """Return the local read-only catalog, prioritizing packaged app resources.
+
+    A released macOS app must never depend on a developer's Builds directory or
+    override an embedded database with a host environment variable. The
+    requested catalog is shipped *uncompressed* and queried in place.
+    """
+    resources = Path(__file__).resolve().parent
+    if resources.name == 'Resources' and resources.parent.name == 'Contents':
+        return resources / SEARCH_RELATIVE
     explicit = os.environ.get('CFCONVERTER_SEARCH_DB', '').strip()
     if explicit:
         return Path(explicit).expanduser().resolve()
@@ -515,6 +703,22 @@ def application(environ, start_response):
         if method in ('GET', 'HEAD') and sub in ('/', '/health'):
             return _reply(start_response, 200, {'ok': True, 'schema': SCHEMA, 'key': KEY,
                 'converter': bool(_cli()), 'mode': 'local'}, method=method)
+        if method == 'POST' and sub == '/packs/spreadsheet':
+            return _reply(start_response, 200, _import_spreadsheet(environ), method=method)
+        if method in ('GET', 'HEAD') and sub == '/packs/plan':
+            from api.asset_gallery import content_pack_plan
+            builds = environ.get('cfconverter.builds_root')
+            if not builds:
+                raise RuntimeError('Content Pack plan requires a designated Builds root')
+            return _reply(start_response, 200, content_pack_plan(Path(builds)), method=method)
+        if method == 'POST' and sub == '/packs/solid':
+            return _reply(start_response, 201, _solid_draft(environ), method=method)
+        if method == 'POST' and sub == '/packs/reviews':
+            from api.asset_gallery import generate_pack_reviews
+            builds = environ.get('cfconverter.builds_root')
+            if not builds:
+                raise RuntimeError('Pack reviews require a designated Builds root')
+            return _reply(start_response, 200, {'ok': True, **generate_pack_reviews(Path(builds))}, method=method)
         if method in ('GET', 'HEAD') and sub == '/search':
             params = parse_qs(environ.get('QUERY_STRING', ''), keep_blank_values=True)
             query = params.get('q', [''])[0].strip()[:200]

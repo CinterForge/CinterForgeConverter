@@ -24,7 +24,7 @@ if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 from build.shared.engines import install
 from build.shared.providers import ensure
-from build.shared.package import build_web, build_search, package_platform, _search_ready, SEARCH_OUTPUT
+from build.shared.package import build_web, build_search, _search_ready, SEARCH_OUTPUT
 
 OUTPUT = {'linux': 'Converter', 'mac': 'Converter', 'win': 'Converter.exe'}
 
@@ -82,6 +82,14 @@ def _smoke(binary: Path, *, require_engines: bool = False, builds: Path | None =
             sound.setnchannels(1);sound.setsampwidth(2);sound.setframerate(8000)
             sound.writeframes(b''.join(struct.pack('<h', round(8000 * math.sin(i * 2 * math.pi * 440 / 8000)))
                                        for i in range(800)))
+        if engines.get('Assimp'):
+            # Real 3D conversion, not merely finding an `assimp` executable.
+            obj = root / 'triangle.obj'
+            obj.write_text('o Triangle\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n')
+            ply = root / 'triangle.ply'
+            result = _exec(binary, 'convert', str(obj), str(ply))
+            if not ply.is_file() or ply.stat().st_size < 32 or not any(e.get('event') == 'done' for e in result):
+                raise RuntimeError('Real Assimp OBJ-to-PLY conversion failed')
         if engines.get('FFmpeg'):
             result = _exec(binary, 'convert', str(root / 'audio.wav'), str(root / 'audio.flac'))
             if not (root / 'audio.flac').is_file() or not any(e.get('event') == 'artifact' for e in result):
@@ -102,16 +110,22 @@ def setup(repo: Path, builds: Path, platform: str, args) -> None:
             print('[CC setup] Browser dependency unavailable; partial developer build only', flush=True)
     if platform == 'web':
         return
-    # Plugins owns indexing. Converter can consume an already-prepared index, not
-    # trigger provider data downloads during a macOS application build.
-    if not args.allow_partial:
-        ensure(repo, builds, prepared_only=True)
+    # Converter Setup owns provider index construction and its compact runtime DB.
+    # An ordinary Setup reuses prepared catalogs; acquisition requires opt-in.
+    try:
+        # Regular Setup only checks the already prepared provider catalogs.
+        # Do not pass an acquisition-only keyword to older deployments of the
+        # provider validator: it is optional and was introduced separately.
+        # Actual provider acquisition must remain an explicit user request.
+        if args.acquire_providers:
+            ensure(repo, builds, acquire=True)
+        else:
+            ensure(repo, builds, prepared_only=args.prepared_only)
         build_search(builds, target_mib=args.target_mib)
-    else:
-        try:
-            build_search(builds, target_mib=args.target_mib)
-        except (FileNotFoundError, RuntimeError) as error:
-            print(f'[CC setup] Search indexes unavailable: {error}; partial developer build', flush=True)
+    except (FileNotFoundError, RuntimeError) as error:
+        if not args.allow_partial:
+            raise
+        print(f'[CC setup] Search indexes unavailable: {error}; partial developer build', flush=True)
     state = install(repo, builds, platform, manifest=args.dependencies, strict=not args.allow_partial)
     print(f'[CC setup] Engine preflight: {state["engines"].keys()} missing={state["missing"]}', flush=True)
 
@@ -170,14 +184,14 @@ def build(repo: Path, builds: Path, platform: str, args) -> None:
     if not _host(platform):
         raise RuntimeError(f'Cross-platform binary produced but native {platform} smoke must run on a matching host')
     smoke = _smoke(executable, require_engines=False, builds=builds)
-    complete = all(smoke['engines'].get(engine) for engine in ('FFmpeg','Assimp','ImageMagick','CraftMaster'))
+    complete = all(smoke['engines'].get(engine) for engine in ('FFmpeg','Assimp','ImageMagick'))
     receipt = {'key':'cfconverter','platform':platform,'version':'2026','sha256':_digest(executable),
                'release_ready': complete,
                'test_status':'passed','native_build_smoke':smoke}
     (folder / 'build-receipt.json').write_text(json.dumps(receipt,indent=2,sort_keys=True)+'\n')
     print(f'[CC build] Native Converter built and basic smoke passed: {executable}', flush=True)
-    if any(not smoke['engines'].get(engine) for engine in ('FFmpeg','Assimp','ImageMagick','CraftMaster')):
-        print('[CC build] WARNING: not all engine families are wired; build receipt covers implemented operations ONLY.',flush=True)
+    if any(not smoke['engines'].get(engine) for engine in ('FFmpeg','Assimp','ImageMagick')):
+        print('[CC build] WARNING: media engine requirements incomplete; native release cannot stage.',flush=True)
 
 
 def stage(repo: Path, builds: Path, platform: str, args) -> None:
@@ -187,11 +201,8 @@ def stage(repo: Path, builds: Path, platform: str, args) -> None:
             raise RuntimeError('Build the Converter WebApp first')
         print(f'[CC stage] WebApp content ready for integrated Hugo build: {product}', flush=True)
         return
-    if args.allow_partial:
-        from build.shared.full_release import stage as stage_preview
-        staged, _ = stage_preview(repo, builds, platform, allow_partial=True)
-    else:
-        staged = package_platform(repo, builds, platform, profile='full')
+    from build.shared.full_release import stage as stage_native
+    staged, _ = stage_native(repo, builds, platform, allow_partial=args.allow_partial)
     print(f'[CC stage] Staged Converter and browser UI: {staged}', flush=True)
 
 
@@ -214,9 +225,26 @@ def test(repo: Path, builds: Path, platform: str, args) -> None:
     receipt = json.loads((staged / 'build-receipt.json').read_text())
     if receipt['sha256'] != _digest(binary):
         raise RuntimeError('Staged native Converter differs from successful Build')
-    search = builds / 'Databases/ConverterSearch/converter_search.db'
-    if not args.allow_partial and not _search_ready(search):
-        raise RuntimeError('Staged unified search database failed validation')
+    search = (staged / 'CinterForgeConverter.app/Contents/Resources' / SEARCH_OUTPUT
+              if platform == 'mac' else staged / SEARCH_OUTPUT)
+    if not args.allow_partial:
+        if not _search_ready(search):
+            raise RuntimeError(f'Staged application search database failed validation: {search}')
+        # Check the *packaged* catalog, not the source database under Builds.
+        import sqlite3
+        from build.shared.package import SEARCH_SOURCES
+        with sqlite3.connect(search.as_uri() + '?mode=ro', uri=True) as catalog:
+            packaged = {row[0] for row in catalog.execute('SELECT name FROM providers')}
+        if packaged != set(SEARCH_SOURCES):
+            raise RuntimeError('Staged application search catalog is missing providers')
+    if platform == 'mac' and not args.allow_partial:
+        resources = staged / 'CinterForgeConverter.app/Contents/Resources'
+        runtime = resources / 'Runtime/bin/python3'
+        if not runtime.is_file() or not os.access(runtime, os.X_OK):
+            raise RuntimeError('Staged macOS app is missing its executable Python runtime')
+        for engine in ('ffmpeg', 'ffprobe', 'magick', 'assimp'):
+            if not (staged / 'CinterForgeConverter.app/Contents/MacOS/Engines' / engine).is_file():
+                raise RuntimeError(f'Staged macOS app is missing bundled {engine}')
     if not _host(platform):
         raise RuntimeError(f'Cannot smoke-test {platform} binary on this host')
     smoke = _smoke(binary, builds=builds)
@@ -237,11 +265,15 @@ def main(argv=None) -> int:
     cli.add_argument('--offline-browser',action='store_true',help='Do not fetch Babylon browser dependencies')
     cli.add_argument('--repo-root',type=Path,default=_REPO)
     cli.add_argument('--dependencies',type=Path,help='Pinned HTTPS engine dependency manifest')
-    cli.add_argument('--target-mib',type=int,default=1024)
-    cli.add_argument('--prepared-only',action='store_true',help='Never trigger source-index acquisition')
+    cli.add_argument('--target-mib',type=int,default=2048,
+                     help='Upper bound for the separate search ZIP; default 2048 MiB (complete Beta 1 catalog)')
+    cli.add_argument('--prepared-only',action='store_true',help='Use existing source indexes only; never acquire')
+    cli.add_argument('--acquire-providers',action='store_true',help='Explicitly allow Converter Setup to build missing provider indexes (may download large data)')
     cli.add_argument('--allow-partial',action='store_true',help='Developer-only: allow unavailable optional engines')
     cli.add_argument('--toolchain',type=Path,help='CMake cross-toolchain path within Builds')
     args=cli.parse_args(argv)
+    if args.prepared_only and args.acquire_providers:
+        cli.error("--prepared-only and --acquire-providers are mutually exclusive")
     repo = args.repo_root.resolve()
     if not (repo / 'CC').is_file():
         cli.error(f'Not a CinterForgeConverter repository: {repo}')

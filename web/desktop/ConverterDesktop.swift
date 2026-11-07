@@ -43,17 +43,36 @@ final class ConverterApplication: NSObject, NSApplicationDelegate {
             return
         }
         let env = ProcessInfo.processInfo.environment
-        let developmentBuilds = buildsRoot()
+        let bundledSearch = resources.appendingPathComponent("Databases/ConverterSearch/converter_search.db")
+        let bundledPython = resources.appendingPathComponent("Runtime/bin/python3")
+        // Release assets always come from the app. Builds is only a developer
+        // input, and never overrides the embedded catalog after distribution.
+        let isInstalledRelease = FileManager.default.isExecutableFile(atPath: bundledPython.path)
+        if isInstalledRelease && !FileManager.default.fileExists(atPath: bundledSearch.path) {
+            fail("Converter release is missing its bundled search database.")
+            return
+        }
+        let developmentBuilds = isInstalledRelease ? nil : buildsRoot()
         let dataRoot: URL
         if let builds = developmentBuilds {
             dataRoot = builds
-        } else if let steamapps = env["CINTER_STEAMAPPS_ROOT"], !steamapps.isEmpty {
-            // OS-provisioned runtime storage. No writes inside the signed .app.
-            dataRoot = URL(fileURLWithPath: steamapps, isDirectory: true)
-                .appendingPathComponent("CinterForge/Converter", isDirectory: true)
         } else {
-            fail("Converter requires an OS-provisioned CINTER_STEAMAPPS_ROOT for installed runtime data. Debug builds use the sibling Builds directory.")
-            return
+            // Users can launch the downloaded app without any shell variables.
+            // Only authored jobs/drafts are written here, never into the app.
+            let steamRoot: URL
+            if let override = env["CINTER_STEAMAPPS_ROOT"], !override.isEmpty {
+                steamRoot = URL(fileURLWithPath: override, isDirectory: true)
+            } else {
+                steamRoot = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent("steamapps", isDirectory: true)
+            }
+            dataRoot = steamRoot.appendingPathComponent("CinterForge/Converter", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true)
+            } catch {
+                fail("Cannot create Converter runtime data directory: \(error)")
+                return
+            }
         }
         let shippedPython = resources.appendingPathComponent("Runtime/bin/python3")
         let python: URL
@@ -103,9 +122,11 @@ final class ConverterApplication: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        let bundledSearch = resources.appendingPathComponent("Databases/ConverterSearch/converter_search.db")
-        if FileManager.default.fileExists(atPath: bundledSearch.path) {
+        if isInstalledRelease {
             variables["CFCONVERTER_SEARCH_DB"] = bundledSearch.path
+        } else {
+            // Never inherit a stale shell override for a packaged application.
+            variables.removeValue(forKey: "CFCONVERTER_SEARCH_DB")
         }
         runner.environment = variables
         runner.currentDirectoryURL = resources

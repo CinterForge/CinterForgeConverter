@@ -16,6 +16,26 @@
 <button id="pack-draft" type="button" disabled>Export Pack authoring draft</button>
 <p class="small">Pack drafts include voxel data, preview and source attribution. They must pass Plugins' Pack Build → Stage → Test before Collection can install them.</p>
 <div id="status" role="status">Choose a model or run the demo cube.</div>
+<section id="spreadsheet-authoring" class="spreadsheet-authoring">
+<h2>Content Packs · spreadsheet batch</h2>
+<p>Uses the same JavaScript Blockify engine as single-asset authoring. Reads
+<code>Builds/Assets/ContentPacks/assets/AssetMigration.csv</code> and models from
+<code>Builds/Assets</code>. Missing source models are reported, not invented.
+Resolution 0 preserves the original GLB without voxelizing it.</p>
+<label>Import or replace ContentPacks spreadsheet (export .xlsx as UTF-8 CSV)
+<input id="spreadsheet-file" type="file" accept=".csv,text/csv"></label>
+<button id="import-spreadsheet" type="button" class="secondary">Replace project CSV (keep backup)</button>
+<button id="load-spreadsheet" type="button" class="secondary">Load spreadsheet</button>
+<label>Pack <select id="spreadsheet-pack" disabled><option value="">All Packs</option></select></label>
+<button id="process-spreadsheet" type="button" disabled>Process available assets</button>
+<button id="stop-spreadsheet" type="button" class="secondary" disabled>Stop after current asset</button>
+<p><a href="/pack-reviews">Open / refresh Pack review galleries</a> · review authored draft outputs with Babylon viewer and thumbnails.</p>
+<div id="spreadsheet-status" role="status" aria-live="polite">Load the spreadsheet to see asset readiness.</div>
+<div id="spreadsheet-assets" aria-label="Spreadsheet assets"></div>
+<p class="small">Exports are authoring drafts under Builds/Intermediates/Packs/ConverterImports.
+They require Plugins review and Pack Build → Stage → Test before publication.
+This browser-based batch runs sequentially while the Converter window remains open.</p>
+</section>
 <h2>Other conversion engines</h2>
 <p>FFmpeg · ImageMagick · Assimp — available through the bundled Converter CLI. In the macOS app, choose <strong>Convert with native engine</strong> to select files.</p>
 <button type="button" id="native-convert" class="secondary">Convert with native engine</button>

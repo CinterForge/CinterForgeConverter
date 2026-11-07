@@ -83,19 +83,43 @@ async function refresh() {
         render();
     } catch (cause) { error(cause.message); }
 }
+/** Upload progress is a real byte count, independent of encoding progress. */
+function uploadWithProgress(form, file, position, totalFiles) {
+    return new Promise((resolve, reject) => {
+        const transfer = new XMLHttpRequest();
+        transfer.open("POST", `${api}/upload`);
+        transfer.upload.addEventListener("progress", event => {
+            const uploaded = (event.loaded / 1048576).toFixed(1);
+            const total = event.lengthComputable ? ` / ${(event.total / 1048576).toFixed(1)} MiB (${Math.floor(100 * event.loaded / event.total)}%)` : " MiB";
+            elements.message.textContent = `Uploading ${position}/${totalFiles}: ${file.name} — ${uploaded}${total}`;
+        });
+        transfer.addEventListener("load", () => {
+            let result;
+            try { result = JSON.parse(transfer.responseText); }
+            catch (_) { reject(new Error(`Upload returned invalid JSON (HTTP ${transfer.status})`)); return; }
+            if (transfer.status < 200 || transfer.status >= 300) {
+                reject(new Error(result.error || `Upload HTTP ${transfer.status}`));
+            } else resolve(result);
+        });
+        transfer.addEventListener("error", () => reject(new Error(`Network failure uploading ${file.name}`)));
+        transfer.addEventListener("abort", () => reject(new Error(`Upload cancelled: ${file.name}`)));
+        transfer.send(form);
+    });
+}
 async function upload(files) {
     if (uploading || !files.length) return;
     uploading = true;
     error("");
     try {
-        for (const file of files) {
+        for (const [index, file] of files.entries()) {
             const form = new FormData();
             form.append("file", file, file.name);
             form.append("settings", JSON.stringify(settings()));
-            const data = await request("/upload", {method:"POST",body:form});
+            const data = await uploadWithProgress(form, file, index + 1, files.length);
             selectedId = data.job.id;
             await refresh();
         }
+        elements.message.textContent = `Uploaded ${files.length} file(s). Ready to convert.`;
     } catch (cause) { error(cause.message); }
     finally { uploading = false; elements.files.value = ""; }
 }

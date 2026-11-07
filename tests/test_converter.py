@@ -81,6 +81,256 @@ class ConverterTests(unittest.TestCase):
         self.assertTrue((HERE / 'build/data/indexing/build_heroicons_index.py').is_file())
         self.assertNotIn('CinterForgeServer', (HERE/'build/shared/providers.py').read_text())
 
+    def test_mac_setup_reuses_indexes_with_legacy_provider_validator(self):
+        """Normal Setup must not require the newer acquisition-only argument.
+
+        This guards against the real HOPE-DEV failure: ensure() got an
+        unexpected keyword argument 'acquire', despite all nine indexes being
+        present. A default Setup must not invoke provider acquisition.
+        """
+        from types import SimpleNamespace
+        from build.shared import lifecycle
+
+        checks = []
+
+        def existing_validator(repo, builds, *, prepared_only=False):
+            checks.append((repo, builds, prepared_only))
+
+        args = SimpleNamespace(offline_browser=True, allow_partial=False,
+                               prepared_only=False, acquire_providers=False,
+                               target_mib=2048, dependencies=None)
+        with patch.object(lifecycle, 'ensure', side_effect=existing_validator), \
+             patch.object(lifecycle, 'build_search') as search, \
+             patch.object(lifecycle, 'install', return_value={'engines': {}, 'missing': []}):
+            lifecycle.setup(HERE, self.builds, 'mac', args)
+
+        self.assertEqual(checks, [(HERE, self.builds, False)])
+        search.assert_called_once_with(self.builds, target_mib=2048)
+
+    def test_provider_acquisition_is_explicitly_opted_in(self):
+        """The acquisition keyword is used only for --acquire-providers."""
+        from types import SimpleNamespace
+        from build.shared import lifecycle
+
+        args = SimpleNamespace(offline_browser=True, allow_partial=False,
+                               prepared_only=False, acquire_providers=True,
+                               target_mib=2048, dependencies=None)
+        with patch.object(lifecycle, 'ensure') as ensure_providers, \
+             patch.object(lifecycle, 'build_search'), \
+             patch.object(lifecycle, 'install', return_value={'engines': {}, 'missing': []}):
+            lifecycle.setup(HERE, self.builds, 'mac', args)
+
+        ensure_providers.assert_called_once_with(HERE, self.builds, acquire=True)
+
+    def write_content_packs_fixture(self):
+        """Two real local models and one absent model in the authored CSV format."""
+        import csv
+        assets = self.builds / 'Assets'
+        source = assets / 'ContentPacks/assets/AssetMigration.csv'
+        source.parent.mkdir(parents=True, exist_ok=True)
+        (assets / 'Animated').mkdir(parents=True, exist_ok=True)
+        # Minimal valid GLB v2 with one JSON chunk, no visual geometry.
+        import struct
+        payload = b'{"asset":{"version":"2.0"}}'
+        payload += b' ' * (-len(payload) % 4)
+        model = b'glTF' + struct.pack('<II', 2, 20 + len(payload)) + \
+                struct.pack('<I4s', len(payload), b'JSON') + payload
+        (assets / 'Animated/solid.glb').write_bytes(model)
+        (assets / 'Animated/voxel.glb').write_bytes(model)
+        columns = ['Asset Name', 'Minecraft Name', 'Command Name', 'Pack Name',
+                   'Top Level Folder', 'UCI', 'Source Format', 'Blockify Resolution', 'Notes']
+        entries = [
+            ('Solid', 'Solid character', 'solid', 'Wild Kingdom', 'SOLID', '0', 'Animated/solid.glb'),
+            ('Voxel', 'Voxel creature', 'voxel', 'Wild Kingdom', 'VOXEL', '32', 'Animated/voxel.glb'),
+            ('Absent', 'Missing model', 'missing', 'City Stories', 'MISSING', '96', 'Animated/missing.glb'),
+        ]
+        with source.open('w', newline='', encoding='utf-8') as handle:
+            writer = csv.DictWriter(handle, fieldnames=columns)
+            writer.writeheader()
+            for name, minecraft, command, pack, uci, resolution, path in entries:
+                writer.writerow({'Asset Name': name, 'Minecraft Name': minecraft,
+                                'Command Name': command, 'Pack Name': pack,
+                                'Top Level Folder': 'Animated', 'UCI': uci,
+                                'Source Format': 'glb', 'Blockify Resolution': resolution,
+                                'Notes': 'Source Path: ' + path})
+        return source
+
+    def test_content_pack_spreadsheet_plan_reports_real_readiness(self):
+        self.write_content_packs_fixture()
+        code, _, body = wsgi('/creative-suite/media-encoder/api/packs/plan', builds=self.builds)
+        self.assertEqual(code, 200)
+        plan = json.loads(body)
+        self.assertEqual((plan['total'], plan['available'], plan['missing'], plan['solid']), (3,2,1,1))
+        self.assertEqual(plan['rows'][0]['kind'], 'solid')
+        self.assertEqual(plan['rows'][1]['model_url'], '/assets/Animated/voxel.glb')
+        self.assertIsNone(plan['rows'][2]['model_url'])
+        self.assertEqual({pack['name'] for pack in plan['packs']}, {'Wild Kingdom', 'City Stories'})
+
+    def test_spreadsheet_solid_pack_draft_preserves_original_glb(self):
+        self.write_content_packs_fixture()
+        code, _, body = wsgi('/creative-suite/media-encoder/api/packs/solid',
+            method='POST', content_type='application/json', builds=self.builds,
+            body=json.dumps({'uci':'SOLID'}).encode())
+        self.assertEqual(code, 201, body)
+        result = json.loads(body)
+        self.assertFalse(result['publishable'])
+        self.assertEqual(result['kind'], 'solid')
+        path = self.builds / 'Intermediates/Packs/ConverterImports' / (result['id'] + '.zip')
+        with zipfile.ZipFile(path) as archive:
+            self.assertEqual(archive.read('Solid/source.glb'), (self.builds/'Assets/Animated/solid.glb').read_bytes())
+            pack = json.loads(archive.read('pack.json'))
+            self.assertEqual(pack['project']['pack_name'], 'Wild Kingdom')
+            self.assertEqual(pack['project']['resolution'], 0)
+            manifest = json.loads(archive.read('source-manifest.json'))
+            self.assertEqual(manifest['files']['Solid/source.glb'], hashlib.sha256(archive.read('Solid/source.glb')).hexdigest())
+        code, _, body = wsgi('/creative-suite/media-encoder/api/packs/solid',
+            method='POST', content_type='application/json', builds=self.builds,
+            body=json.dumps({'uci':'VOXEL'}).encode())
+        self.assertEqual(code, 400)
+        self.assertIn(b'JavaScript Blockify', body)
+
+    def test_spreadsheet_blockify_draft_retains_pack_and_uci(self):
+        self.write_content_packs_fixture()
+        payload = {'blockify': {'schema':'cinterforge-blockify-v3',
+                   'dimensions': {'width':2,'height':2,'depth':2},
+                   'base_voxels':[{'x':0,'y':0,'z':0,'r':100,'g':20,'b':0}],
+                   'voxel_edits':[], 'resolution':32},
+                   'source': {'provider':'other','asset_id':'spoofed'},
+                   'project': {'uci':'VOXEL', 'pack_name':'untrusted browser name'}}
+        code, _, body = wsgi('/creative-suite/media-encoder/api/blockify/draft',
+                             method='POST', content_type='application/json',
+                             builds=self.builds, body=json.dumps(payload).encode())
+        self.assertEqual(code, 201, body)
+        path = self.builds / 'Intermediates/Packs/ConverterImports' / (json.loads(body)['id']+'.zip')
+        with zipfile.ZipFile(path) as archive:
+            pack = json.loads(archive.read('pack.json'))
+            source = json.loads(archive.read('Source/provenance.json'))
+            self.assertEqual(pack['project']['pack_name'], 'Wild Kingdom')
+            self.assertEqual(pack['project']['uci'], 'VOXEL')
+            self.assertEqual(source['provider'], 'shared-assets')
+            self.assertEqual(source['asset_id'], 'VOXEL')
+            self.assertNotIn('spoofed', str(source))
+
+    def test_spreadsheet_csv_import_is_explicit_validated_and_backed_up(self):
+        source = self.write_content_packs_fixture()
+        original = source.read_bytes()
+        code, _, body = wsgi('/creative-suite/media-encoder/api/packs/spreadsheet',
+                             method='POST', content_type='text/csv; charset=utf-8',
+                             builds=self.builds, body=original)
+        self.assertEqual(code, 200, body)
+        self.assertFalse(json.loads(body)['changed'])
+        self.assertEqual(source.read_bytes(), original)
+        modified = original.replace(b'Voxel creature', b'Blue creature')
+        code, _, body = wsgi('/creative-suite/media-encoder/api/packs/spreadsheet',
+                             method='POST', content_type='text/csv',
+                             builds=self.builds, body=modified)
+        self.assertEqual(code, 200, body)
+        self.assertTrue(json.loads(body)['changed'])
+        self.assertEqual(source.read_bytes(), modified)
+        old_hash = hashlib.sha256(original).hexdigest()[:16]
+        backup = source.parent / ('AssetMigration.backup-' + old_hash + '.csv')
+        self.assertEqual(backup.read_bytes(), original)
+        broken = modified.replace(b'Animated/voxel.glb', b'../../private.glb')
+        code, _, body = wsgi('/creative-suite/media-encoder/api/packs/spreadsheet',
+                             method='POST', content_type='text/csv', builds=self.builds,
+                             body=broken)
+        self.assertEqual(code, 400, body)
+        self.assertEqual(source.read_bytes(), modified)
+
+    def test_converter_generates_babylon_pack_review_pages_from_actual_drafts(self):
+        from api.asset_gallery import generate_pack_reviews
+        self.write_content_packs_fixture()
+        status, _, body = wsgi('/creative-suite/media-encoder/api/packs/solid',
+            method='POST', content_type='application/json', builds=self.builds,
+            body=json.dumps({'uci':'SOLID'}).encode())
+        self.assertEqual(status, 201, body)
+        payload = {'blockify': {'schema':'cinterforge-blockify-v3',
+                   'dimensions': {'width':2,'height':2,'depth':2},
+                   'base_voxels':[{'x':0,'y':0,'z':0,'r':255,'g':0,'b':0}],
+                   'voxel_edits':[], 'resolution':32},
+                   'source':{}, 'project': {'uci':'VOXEL'}}
+        status, _, body = wsgi('/creative-suite/media-encoder/api/blockify/draft',
+            method='POST', content_type='application/json', builds=self.builds,
+            body=json.dumps(payload).encode())
+        self.assertEqual(status, 201, body)
+        report = generate_pack_reviews(self.builds)
+        self.assertEqual(report['assets'], 2)
+        self.assertEqual(report['spreadsheet_assets'], 3)
+        self.assertEqual(report['missing_sources'], 1)
+        root = self.builds / 'Assets/PackReviews'
+        self.assertTrue((root / 'index.html').is_file())
+        self.assertTrue((root / 'Viewer/CIFBlockifyBatch.js').is_file())
+        page = (root / 'Wild Kingdom/index.html').read_text()
+        self.assertIn('Babylon preview', page)
+        self.assertIn('../Viewer/CIFBlockifyBatch.js', page)
+        self.assertIn('../../_viewer/babylon.js', page) if report['viewer'] == 'pinned-local' else self.assertIn('https://cdn.babylonjs.com/babylon.js',page)
+        gallery = root / 'Wild Kingdom/Gallery'
+        solid_key = 'asset-' + hashlib.sha256(b'SOLID').hexdigest()[:24]
+        voxel_key = 'asset-' + hashlib.sha256(b'VOXEL').hexdigest()[:24]
+        self.assertEqual((gallery/(solid_key+'.glb')).read_bytes(), (self.builds/'Assets/Animated/solid.glb').read_bytes())
+        self.assertIn('base_voxels', (gallery/(voxel_key+'.js')).read_text())
+        assets = (gallery/'assets.js').read_text()
+        self.assertIn('Solid character', assets)
+        self.assertIn('Voxel creature', assets)
+        self.assertEqual(len(list(gallery.glob('*.glb'))),1)
+        self.assertFalse(json.loads((root/'generated.json').read_text())['publishable'])
+        # Rebuild is reproducible, and both independent source models stay untouched.
+        self.assertEqual(generate_pack_reviews(self.builds)['assets'],2)
+
+    def test_pack_review_does_not_replace_last_good_output_on_hash_mismatch(self):
+        from api.asset_gallery import generate_pack_reviews
+        self.write_content_packs_fixture()
+        status, _, body = wsgi('/creative-suite/media-encoder/api/packs/solid',
+            method='POST', content_type='application/json', builds=self.builds,
+            body=json.dumps({'uci':'SOLID'}).encode())
+        self.assertEqual(status, 201, body)
+        path = self.builds / 'Intermediates/Packs/ConverterImports' / (json.loads(body)['id']+'.zip')
+        before = generate_pack_reviews(self.builds)
+        receipt = (self.builds/'Assets/PackReviews/generated.json').read_bytes()
+        # A maliciously altered draft cannot replace a previously generated gallery.
+        with zipfile.ZipFile(path, 'a') as archive:
+            archive.writestr('Solid/source.glb', b'glTF' + bytes(32))
+        with self.assertRaisesRegex(ValueError,'checksum mismatch'):
+            generate_pack_reviews(self.builds)
+        self.assertEqual((self.builds/'Assets/PackReviews/generated.json').read_bytes(), receipt)
+        self.assertEqual(before['assets'],1)
+
+    def test_pack_review_route_serves_browser_gallery_on_localhost(self):
+        import threading
+        import urllib.request
+        from ConverterLocalServer import serve
+        self.write_content_packs_fixture()
+        server = serve(HERE / 'web', self.builds)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f'http://127.0.0.1:{server.server_port}'
+        with urllib.request.urlopen(url+'/pack-reviews') as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn(b'Content Pack authoring reviews', response.read())
+        with urllib.request.urlopen(url+'/assets/PackReviews/Wild%20Kingdom/index.html') as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn(b'Pack Review', response.read())
+        status, _, body = wsgi('/creative-suite/media-encoder/api/packs/reviews',
+            method='POST', builds=self.builds)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)['assets'], 0)
+
+    def test_spreadsheet_rejects_unsafe_models_and_broken_inputs(self):
+        source = self.write_content_packs_fixture()
+        value = source.read_text(encoding='utf-8')
+        source.write_text(value.replace('Animated/missing.glb', 'Animated/../secret.glb'), encoding='utf-8')
+        status, _, body = wsgi('/creative-suite/media-encoder/api/packs/plan', builds=self.builds)
+        self.assertEqual(status, 400)
+        self.assertIn(b'Invalid ContentPacks model path', body)
+        source.write_text(value, encoding='utf-8')
+        (self.builds / 'Assets/Animated/escape.glb').symlink_to(self.root / 'private.glb')
+        source.write_text(value.replace('Animated/missing.glb', 'Animated/escape.glb'), encoding='utf-8')
+        status, _, body = wsgi('/creative-suite/media-encoder/api/packs/plan', builds=self.builds)
+        self.assertEqual(status, 400)
+        self.assertIn(b'symlink', body)
+
     def test_blockify_creates_private_plugins_draft_and_downloads_it(self):
         body = {'blockify': {'schema':'cinterforge-blockify-v3',
                             'dimensions':{'width':2,'height':2,'depth':2},
@@ -152,6 +402,261 @@ class ConverterTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'not release-ready'):
             stage(HERE,self.builds,'mac',allow_partial=False)
         self.assertEqual(before,hashlib.sha256(bundled.read_bytes()).hexdigest())
+
+    def test_native_bundle_search_uses_embedded_uncompressed_sqlite(self):
+        """A Finder-launched app must never borrow a Builds or environment DB."""
+        import ConverterAPI as canonical
+        self.prepare_search_indexes()
+        db = build_search(self.builds)
+        resources = self.root / 'CinterForgeConverter.app/Contents/Resources'
+        bundled = resources / 'Databases/ConverterSearch/converter_search.db'
+        bundled.parent.mkdir(parents=True)
+        shutil.copy2(db, bundled)
+        with patch.object(canonical, '__file__', str(resources / 'ConverterAPI.py')):
+            with patch.dict(os.environ, {'CFCONVERTER_SEARCH_DB': str(self.root / 'wrong.db')}):
+                resolved = canonical._search_db({'cfconverter.builds_root': str(self.root / 'missing-builds')})
+                self.assertEqual(resolved, bundled)
+                results = canonical._search_results({'cfconverter.builds_root': str(self.root / 'missing-builds')},
+                                                    'blue', 'pd12m', 10)
+                self.assertEqual(results['sources'][0]['results'][0]['id'], 'pd-one')
+                bundled.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    canonical._search_results({'cfconverter.builds_root': str(self.builds)},
+                                              'blue', 'pd12m', 10)
+
+    def test_mac_stage_large_database_copy_and_zip_progress(self):
+        from build.shared.full_release import _copy_large_resource, zip_tree
+        root = self.root / 'staged'
+        root.mkdir()
+        src = self.root / 'source.db'
+        src.write_bytes(b'a' * (1024 * 1024 + 17))
+        target = root / 'bundled.db'
+        _copy_large_resource(src, target, label='Test DB')
+        self.assertEqual(hashlib.sha256(src.read_bytes()).digest(),
+                         hashlib.sha256(target.read_bytes()).digest())
+        dest = self.root / 'release.zip'
+        zip_tree(root, dest)
+        with zipfile.ZipFile(dest) as archive:
+            self.assertEqual(archive.read('staged/bundled.db'), src.read_bytes())
+
+    def test_media_encoder_upload_reports_real_byte_progress(self):
+        source = (HERE / 'web/MediaEncoder/app.js').read_text()
+        self.assertIn('new XMLHttpRequest()', source)
+        self.assertIn('transfer.upload.addEventListener("progress"', source)
+        self.assertIn('uploadWithProgress(form, file, index + 1, files.length)', source)
+        self.assertNotIn('request("/upload", {method:"POST"', source)
+
+    def test_mac_setup_provisions_missing_imagemagick_without_claiming_portability(self):
+        """An absent developer `magick` is installed by Setup; not bundled."""
+        from build.shared import engines
+        bin_folder = self.root / 'tools'
+        bin_folder.mkdir()
+        for name in ('ffmpeg', 'ffprobe', 'assimp', 'magick'):
+            executable = bin_folder / name
+            executable.write_text('#!/bin/sh\nexit 0\n')
+            executable.chmod(0o755)
+        installed = False
+
+        def lookup(names):
+            return bin_folder / 'magick' if installed and 'magick' in names else None
+
+        class InstalledBrew:
+            def __init__(self, command, **kwargs):
+                nonlocal installed
+                self.assert_brew_command(command, kwargs)
+                installed = True
+                self.stdout = iter(['==> Installing imagemagick-full\n'])
+
+            def assert_brew_command(self, command, kwargs):
+                self_test.assertEqual(command, ['/opt/homebrew/bin/brew', 'install', '--no-ask', 'imagemagick-full'])
+                self_test.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
+                self_test.assertEqual(kwargs['stderr'], subprocess.STDOUT)
+                for name in ('HOMEBREW_NO_AUTO_UPDATE', 'HOMEBREW_NO_ASK',
+                             'HOMEBREW_NO_ENV_HINTS'):
+                    self_test.assertEqual(kwargs['env'][name], '1')
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def wait(self):
+                return 0
+
+        self_test = self
+        def which(name):
+            return str(bin_folder / name) if name in ('ffmpeg','ffprobe','assimp') else None
+
+        with patch.object(engines.sys, 'platform', 'darwin'), \
+             patch.object(engines, '_existing_mac_engine', side_effect=lookup), \
+             patch.object(engines, '_homebrew_executable', return_value='/opt/homebrew/bin/brew'), \
+             patch.object(engines.subprocess, 'Popen', side_effect=InstalledBrew) as install, \
+             patch.object(engines.shutil, 'which', side_effect=which):
+            result = engines.install(HERE, self.builds, 'mac', strict=True)
+        install.assert_called_once()
+        self.assertEqual(result['missing'], [])
+        self.assertEqual(Path(result['engines']['magick']['path']), bin_folder / 'magick')
+        self.assertFalse(result['engines']['magick']['packaged'])
+
+    def test_mac_imagemagick_outdated_clt_reports_actionable_error(self):
+        """Do not collapse Homebrew's known CLT failure into a generic exit 1."""
+        from build.shared import engines
+
+        class FailedBrew:
+            stdout = iter([
+                '==> Downloading imagemagick-full\n',
+                'Error: Your Command Line Tools are too outdated.\n',
+                'Update them from Software Update in System Settings.\n',
+            ])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return None
+
+            def wait(self):
+                return 1
+
+        with patch.object(engines.sys, 'platform', 'darwin'), \
+             patch.object(engines, '_homebrew_executable', return_value='/opt/homebrew/bin/brew'), \
+             patch.object(engines.subprocess, 'Popen', return_value=FailedBrew()):
+            with self.assertRaisesRegex(RuntimeError, 'Command Line Tools are outdated') as error:
+                engines._provision_mac_imagemagick()
+        self.assertIn('Software Update', str(error.exception))
+        self.assertIn('will be reused', str(error.exception))
+
+    def test_mac_imagemagick_homebrew_unexpected_failure_includes_log_tail(self):
+        from build.shared import engines
+
+        class FailedBrew:
+            stdout = iter(['Error: bottle unavailable for this platform\n'])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return None
+
+            def wait(self):
+                return 7
+
+        with patch.object(engines.sys, 'platform', 'darwin'), \
+             patch.object(engines, '_homebrew_executable', return_value='/opt/homebrew/bin/brew'), \
+             patch.object(engines.subprocess, 'Popen', return_value=FailedBrew()):
+            with self.assertRaisesRegex(RuntimeError, 'bottle unavailable') as error:
+                engines._provision_mac_imagemagick()
+        self.assertIn('exit 7', str(error.exception))
+
+    def test_search_reuse_skips_second_full_db_hash_and_rebuild(self):
+        """A verified filesystem receipt avoids rereading multi-GiB search data."""
+        from build.shared import package
+        self.prepare_search_indexes()
+        first = build_search(self.builds)
+        marker = first.with_suffix('.reuse.json')
+        self.assertTrue(marker.is_file())
+        with patch.object(package, 'digest', side_effect=AssertionError('Unnecessary rehash')):
+            self.assertEqual(build_search(self.builds), first)
+        # Existing pre-upgrade catalogs are verified once, then fast-reused.
+        marker.unlink()
+        with patch.object(package, 'digest', wraps=package.digest) as digest_once:
+            self.assertEqual(build_search(self.builds), first)
+            digest_once.assert_called_once_with(first)
+        with patch.object(package, 'digest', side_effect=AssertionError('Unnecessary rehash')):
+            self.assertEqual(build_search(self.builds), first)
+
+    def test_search_reuse_invalidates_when_provider_changes(self):
+        """Editing an upstream index forces FTS reconstruction, not stale reuse."""
+        self.prepare_search_indexes()
+        first = build_search(self.builds)
+        old_mtime = first.stat().st_mtime_ns
+        source = self.builds / 'Databases' / SEARCH_SOURCES['pd12m']
+        with sqlite3.connect(source) as db:
+            db.execute("INSERT INTO images VALUES('pd-two','Red hill','New','image/jpeg','CC0','https://a.example/two.jpg')")
+        os.utime(source, ns=(old_mtime + 2_000_000_000, old_mtime + 2_000_000_000))
+        second = build_search(self.builds)
+        self.assertEqual(first, second)
+        with sqlite3.connect(second) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM assets').fetchone()[0], 11)
+
+    def test_pinned_dependency_download_reports_bytes_and_rejects_truncation(self):
+        from build.shared import engines
+        class FakeResponse(BytesIO):
+            def __init__(self, payload, reported):
+                super().__init__(payload)
+                self.headers = {'Content-Length': str(reported)}
+        destination = self.root / 'engine.archive'
+        with patch.object(engines, 'urlopen', return_value=FakeResponse(b'abc', 3)):
+            engines._download_pinned_archive('https://example.test/archive', destination, 'magick')
+        self.assertEqual(destination.read_bytes(), b'abc')
+        with patch.object(engines, 'urlopen', return_value=FakeResponse(b'abc', 5)):
+            with self.assertRaisesRegex(RuntimeError, 'Truncated magick download'):
+                engines._download_pinned_archive('https://example.test/archive', destination, 'magick')
+
+    def test_mac_setup_locates_existing_imagemagick_without_shell_path(self):
+        """Existing Homebrew SDKs can be used for development, not claimed portable."""
+        from build.shared import engines
+        sdk = self.root / 'homebrew/opt/imagemagick'
+        binary = sdk / 'bin/magick'
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b'#!/bin/sh\nexit 0\n')
+        binary.chmod(0o755)
+        detected_brew = lambda name: '/usr/local/bin/brew' if name == 'brew' else None
+        def existing_formula(command, **_):
+            if command[-1] == 'imagemagick-full':
+                return subprocess.CompletedProcess(command, 1, '', 'not installed')
+            return subprocess.CompletedProcess(command, 0, str(sdk)+'\n', '')
+        with patch.object(engines.sys, 'platform', 'darwin'):
+            with patch.object(engines.shutil, 'which', side_effect=detected_brew):
+                with patch.object(engines.subprocess, 'run', side_effect=existing_formula):
+                    self.assertEqual(engines._existing_mac_engine(('magick', 'convert')), binary)
+        # A dynamically linked Homebrew executable cannot be bundled by copying it.
+        self.assertEqual(engines._existing_mac_engine(('magick', 'convert')), None)
+
+
+    def test_mac_existing_full_keg_wins_over_standard_and_missing_path(self):
+        """The full formula is keg-only; don't require PATH or a brew link."""
+        from build.shared import engines
+        installed = self.root / 'brew/Cellar/imagemagick-full/7.1.2/bin/magick'
+        installed.parent.mkdir(parents=True)
+        installed.write_text('#!/bin/sh\nexit 0\n')
+        installed.chmod(0o755)
+        regular = self.root / 'brew/Cellar/imagemagick/7.1.2/bin/magick'
+        regular.parent.mkdir(parents=True)
+        regular.write_text('#!/bin/sh\nexit 0\n')
+        regular.chmod(0o755)
+
+        commands = []
+        def brew_prefix(command, **_):
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 0,
+                str(installed.parent.parent) + '\n' if command[-1] == 'imagemagick-full'
+                else str(regular.parent.parent) + '\n', '')
+        with patch.object(engines.sys, 'platform', 'darwin'), \
+             patch.object(engines, '_homebrew_executable', return_value='/opt/homebrew/bin/brew'), \
+             patch.object(engines.subprocess, 'run', side_effect=brew_prefix), \
+             patch.object(engines.shutil, 'which', return_value=None):
+            self.assertEqual(engines._existing_mac_engine(('magick', 'convert')), installed)
+        self.assertEqual(commands[0], ['/opt/homebrew/bin/brew', '--prefix', '--installed', 'imagemagick-full'])
+
+    def test_mac_keg_prefix_must_be_installed_not_merely_predicted(self):
+        """Do not accept Homebrew's uninstalled formula destination as installed."""
+        from build.shared import engines
+        completed = subprocess.CompletedProcess([], 1, '', 'not installed')
+        with patch.object(engines.sys, 'platform', 'darwin'), \
+             patch.object(engines, '_homebrew_executable', return_value='/opt/homebrew/bin/brew'), \
+             patch.object(engines.subprocess, 'run', return_value=completed):
+            self.assertIsNone(engines._existing_mac_engine(('magick',)))
+
+    def test_search_budget_is_two_gib_across_entry_points(self):
+        """The separate search ZIP limit is 2048 MiB; the embedded DB is raw."""
+        import inspect
+        from build.shared import package
+        self.assertEqual(inspect.signature(package.build_search).parameters['target_mib'].default, 2048)
+        self.assertIn('default=2048', (HERE / 'build.py').read_text())
+        self.assertIn('2048 * 1024 * 1024', (HERE / 'build/shared/package.py').read_text())
+        self.assertIn('2048 * 1024 * 1024', (HERE / 'build.py').read_text())
 
     def test_mac_gui_resolves_setup_engines_without_finder_path(self):
         swift = (HERE/'web/desktop/ConverterDesktop.swift').read_text()

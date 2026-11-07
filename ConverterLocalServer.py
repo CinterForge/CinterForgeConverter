@@ -10,9 +10,10 @@ from __future__ import annotations
 import argparse
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
+import mimetypes
 import os
-from pathlib import Path
-from urllib.parse import urlsplit
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit, unquote
 from wsgiref.util import setup_testing_defaults
 
 from ConverterAPI import MAX_UPLOAD, application
@@ -78,6 +79,52 @@ class Handler(SimpleHTTPRequestHandler):
         except (ValueError, RuntimeError, OSError) as error:
             self.send_error(503,str(error)[:200])
 
+    def _asset_file(self, method: str):
+        """Serve shared authored previews only on the Converter loopback host.
+
+        Models, GLTF buffers, thumbnails and pinned Babylon scripts must share
+        an HTTP origin; a file:// HTML gallery cannot load these reliably.
+        """
+        raw = urlsplit(self.path).path
+        relative = unquote(raw[len('/assets/'):])
+        if ('\\' in relative or '\x00' in relative or not relative
+                or relative.startswith('/') or any(part in ('..', '.') for part in PurePosixPath(relative).parts)):
+            self.send_error(403, 'Invalid asset path'); return
+        root = (self.server.builds / 'Assets').resolve()
+        path = root / relative
+        try:
+            target = path.resolve(strict=True)
+            if not target.is_relative_to(root) or not target.is_file() or any(
+                    part.is_symlink() for part in [path, *path.parents] if part != root):
+                raise ValueError('Asset is not a regular file inside the shared library')
+            size = target.stat().st_size
+        except (FileNotFoundError, ValueError, OSError):
+            self.send_error(404, 'Asset not found'); return
+        mime = mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
+        if target.suffix.lower() == '.gltf': mime = 'model/gltf+json'
+        if target.suffix.lower() == '.glb': mime = 'model/gltf-binary'
+        self.send_response(200)
+        self.send_header('Content-Type', mime)
+        self.send_header('Content-Length', str(size))
+        self.end_headers()
+        if method == 'GET':
+            with target.open('rb') as file:
+                while data := file.read(1024 * 1024):
+                    self.wfile.write(data)
+
+    def _gallery(self, method: str):
+        """Refresh the gallery from current manifests when opened from Converter."""
+        if method == 'GET':
+            try:
+                from api.asset_gallery import generate
+                generate(self.server.builds)
+            except (OSError, ValueError, RuntimeError) as error:
+                self.send_error(503, 'Gallery generation failed: ' + str(error)[:160]); return
+        self.send_response(303)
+        self.send_header('Location', '/assets/AssetGallery.html')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
     def do_GET(self):
         if not self._host_ok():
             self.send_error(403, 'Loopback Host required')
@@ -85,6 +132,8 @@ class Handler(SimpleHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path.startswith('/creative-suite/media-encoder/api'):
             return self._api('GET')
+        if path == '/asset-gallery':return self._gallery('GET')
+        if path.startswith('/assets/'):return self._asset_file('GET')
         if path == '/':self.path='/index.html'
         # Do not serve installer, parent folders, or symlinked content.
         resolved=(self.server.frontend/urlsplit(self.path).path.lstrip('/')).resolve()
@@ -93,7 +142,12 @@ class Handler(SimpleHTTPRequestHandler):
         return super().do_GET()
 
     def do_HEAD(self):
-        if urlsplit(self.path).path.startswith('/creative-suite/media-encoder/api'):
+        path = urlsplit(self.path).path
+        if not self._host_ok():
+            self.send_error(403, 'Loopback Host required'); return
+        if path == '/asset-gallery':return self._gallery('HEAD')
+        if path.startswith('/assets/'):return self._asset_file('HEAD')
+        if path.startswith('/creative-suite/media-encoder/api'):
             return self._api('HEAD')
         if not self._host_ok():
             self.send_error(403, 'Loopback Host required');return

@@ -70,6 +70,104 @@ class ConverterTests(unittest.TestCase):
                         INSERT INTO assets VALUES('item-one','Blue icon','square icon','https://example.org/blue.svg','','image/svg+xml','CC0','Artist','https://example.org/blue.svg','<svg xmlns="http://www.w3.org/2000/svg"></svg>');""")
         return self.builds / 'Databases' / SEARCH_SOURCES['pd12m']
 
+    def test_converter_setup_reuses_owned_indexes_without_server_or_network(self):
+        from build.shared.providers import ensure
+        self.prepare_search_indexes()
+        ensure(HERE, self.builds, prepared_only=True)
+        missing = self.builds / 'Databases' / SEARCH_SOURCES['heroicons']
+        missing.unlink()
+        with self.assertRaisesRegex(FileNotFoundError, '--acquire-providers'):
+            ensure(HERE, self.builds)
+        self.assertTrue((HERE / 'build/data/indexing/build_heroicons_index.py').is_file())
+        self.assertNotIn('CinterForgeServer', (HERE/'build/shared/providers.py').read_text())
+
+    def test_blockify_creates_private_plugins_draft_and_downloads_it(self):
+        body = {'blockify': {'schema':'cinterforge-blockify-v3',
+                            'dimensions':{'width':2,'height':2,'depth':2},
+                            'base_voxels':[{'x':0,'y':0,'z':0,'r':255,'g':0,'b':0}],
+                            'voxel_edits':[], 'resolution':16},
+                'source':{'provider':'objaverse','asset_id':'ob-one',
+                          'title':'Blue dragon','license':'by','creator':'Author',
+                          'source_url':'https://sketchfab.com/models/test'}}
+        code, _, raw = wsgi('/creative-suite/media-encoder/api/blockify/draft',
+                             method='POST', body=json.dumps(body).encode(),
+                             content_type='application/json', builds=self.builds)
+        self.assertEqual(code,201,raw)
+        created=json.loads(raw)
+        self.assertEqual(created['status'],'authoring')
+        self.assertFalse(created['publishable'])
+        path=self.builds / 'Intermediates/Packs/ConverterImports' / (created['id']+'.zip')
+        self.assertTrue(path.is_file())
+        with zipfile.ZipFile(path) as archive:
+            self.assertEqual(set(archive.namelist()), {'pack.json','Blockify/base.blockify.json',
+                              'Source/provenance.json','source-manifest.json'})
+            pack=json.loads(archive.read('pack.json'))
+            self.assertFalse(pack['publishable'])
+            self.assertEqual(pack['owner'],'CinterForgePlugins')
+            self.assertTrue(pack['requires_plugins_build_stage_test'])
+            self.assertEqual(json.loads(archive.read('Source/provenance.json'))['asset_id'],'ob-one')
+            manifest=json.loads(archive.read('source-manifest.json'))
+            for filename, sha in manifest['files'].items():
+                self.assertEqual(hashlib.sha256(archive.read(filename)).hexdigest(),sha)
+        status, headers, data=wsgi(created['download'],builds=self.builds)
+        self.assertEqual(status,200)
+        self.assertEqual(headers['Content-Type'],'application/zip')
+        self.assertEqual(data,path.read_bytes())
+        invalid={**body, 'source':{'source_url':'file:///etc/passwd'}}
+        status,_,data=wsgi('/creative-suite/media-encoder/api/blockify/draft',
+                           method='POST',body=json.dumps(invalid).encode(),builds=self.builds)
+        self.assertEqual(status,400)
+        self.assertIn(b'HTTP(S)',data)
+        invalid={**body,'blockify':{**body['blockify'],'base_voxels':[]}}
+        status,_,data=wsgi('/creative-suite/media-encoder/api/blockify/draft',
+                           method='POST',body=json.dumps(invalid).encode(),builds=self.builds)
+        self.assertEqual(status,400)
+        self.assertEqual(len(list(path.parent.glob('*.zip'))),1)
+
+    def test_mac_stage_packages_single_catalog_and_preserves_previous_stage(self):
+        from build.shared.full_release import stage
+        self.prepare_search_indexes()
+        db=build_search(self.builds)
+        vendor=self.root/'vendor'
+        vendor.mkdir()
+        for name in ('babylon.js','babylonjs.loaders.min.js'):
+            (vendor/name).write_text('/* test-only browser dependency */')
+        build_web(HERE,self.builds,browser=vendor)
+        built=self.builds/'CreativeSuite/Built/cfconverter/mac/2026/Output'
+        built.mkdir(parents=True)
+        binary=built/'Converter'
+        binary.write_bytes(b'test-only-native-converter')
+        (built/'ConverterDesktop').write_bytes(b'test-only-native-host')
+        (built/'build-receipt.json').write_text(json.dumps({
+            'key':'cfconverter','platform':'mac','sha256':hashlib.sha256(binary.read_bytes()).hexdigest(),
+            'test_status':'passed','release_ready':False}))
+        staged,record=stage(HERE,self.builds,'mac',allow_partial=True)
+        bundled=staged/'CinterForgeConverter.app/Contents/Resources/Databases/ConverterSearch/converter_search.db'
+        self.assertEqual(bundled.read_bytes(),db.read_bytes())
+        self.assertTrue((staged/'CinterForgeConverter.app/Contents/Resources/api/asset_gallery.py').is_file())
+        self.assertTrue(record['search_catalog_packaged'])
+        self.assertFalse(record['python_runtime_packaged'])
+        self.assertFalse(record['complete_for_kevin'])
+        before=hashlib.sha256(bundled.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(RuntimeError,'not release-ready'):
+            stage(HERE,self.builds,'mac',allow_partial=False)
+        self.assertEqual(before,hashlib.sha256(bundled.read_bytes()).hexdigest())
+
+    def test_mac_gui_resolves_setup_engines_without_finder_path(self):
+        swift = (HERE/'web/desktop/ConverterDesktop.swift').read_text()
+        self.assertIn('CreativeSuite/SDKs/cfconverter/mac/manifest.json', swift)
+        for name in ('FFMPEG','FFPROBE','MAGICK','ASSIMP'):
+            self.assertIn('CFCONVERTER_'+name, swift)
+        self.assertIn('isExecutableFile(atPath: declared)', swift)
+
+    def test_frontend_routes_use_single_blockify_and_canonical_api(self):
+        from api import converter as compatibility
+        import ConverterAPI as canonical
+        self.assertIs(compatibility._search_results,canonical._search_results)
+        self.assertIn('Export Pack authoring draft',(HERE/'web/Blockify/index.html').read_text())
+        self.assertIn('Open in Blockify',(HERE/'web/MediaEncoder/app.js').read_text())
+        self.assertIn('Use in Blockify',(HERE/'web/DataSources/index.html').read_text())
+
     def test_single_compact_index_all_providers_search_and_local_svg(self):
         source = self.prepare_search_indexes()
         before = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -163,6 +261,8 @@ class ConverterTests(unittest.TestCase):
             self.assertIn('2026/frontend/MediaEncoder/app.js', archive.namelist())
             self.assertIn('2026/frontend/DataSources/index.html', archive.namelist())
             self.assertIn('2026/ConverterLocalServer.py', archive.namelist())
+            self.assertIn('2026/api/asset_gallery.py', archive.namelist())
+            self.assertIn('2026/build/browser-dependencies.json', archive.namelist())
             self.assertIn('2026/frontend/ifplayer/blockify/CIFBlockify.js', archive.namelist())
 
     def test_local_server_serves_restored_ui_and_wires_existing_backend(self):

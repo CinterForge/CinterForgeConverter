@@ -7,10 +7,14 @@
 <main>
 <section class="controls">
 <h1>Blockify</h1><p>Load a GLB/GLTF asset, voxelize it with the authored JavaScript engine, and export a non-destructive Blockify base.</p>
-<label>3D asset <input id="model" type="file" accept=".glb,.gltf,model/gltf-binary,model/gltf+json"/></label>
+<div id="selected-asset" class="asset-selection" hidden><strong id="selected-title"></strong><p id="selected-license"></p><a id="selected-source" href="#" target="_blank" rel="noopener noreferrer" hidden>Open provider asset page</a><p>Download the permitted GLB asset from its provider, then choose that file below. Viewer links are not direct downloads.</p>
+<label><input type="checkbox" id="confirm-selected-source"> I confirm my imported file corresponds to this catalog asset (license review is still required).</label></div>
+<label>3D asset (self-contained GLB preferred) <input id="model" type="file" accept=".glb,.gltf,model/gltf-binary,model/gltf+json"/></label>
 <div class="dimensions"><label>Width (blocks) <input id="width" type="number" min="1" max="64" value="2"/></label><label>Height <input id="height" type="number" min="1" max="64" value="2"/></label><label>Depth <input id="depth" type="number" min="1" max="64" value="2"/></label></div>
 <button id="blockify" type="button">Blockify asset</button><button id="sample" type="button" class="secondary">Demo cube</button>
 <button id="download" type="button" disabled class="secondary">Export Blockify JSON</button>
+<button id="pack-draft" type="button" disabled>Export Pack authoring draft</button>
+<p class="small">Pack drafts include voxel data, preview and source attribution. They must pass Plugins' Pack Build → Stage → Test before Collection can install them.</p>
 <div id="status" role="status">Choose a model or run the demo cube.</div>
 <h2>Other conversion engines</h2>
 <p>FFmpeg · ImageMagick · Assimp — available through the bundled Converter CLI. In the macOS app, choose <strong>Convert with native engine</strong> to select files.</p>

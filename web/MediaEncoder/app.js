@@ -61,6 +61,15 @@ function render() {
             link.textContent = job.output_name;
             link.addEventListener("click", event => event.stopPropagation());
             output.append(link);
+            if (/\.glb$/i.test(job.output_name)) {
+                const use = document.createElement('a');
+                use.className = 'download';
+                use.style.display = 'block';
+                use.textContent = 'Open in Blockify';
+                use.href = '/Blockify/?job=' + encodeURIComponent(job.id) + '&name=' + encodeURIComponent(job.output_name);
+                use.addEventListener('click', event => event.stopPropagation());
+                output.append(use);
+            }
         } else output.textContent = job.output_name || "—";
         row.append(source,preset,state,output);
         elements.rows.append(row);

@@ -9,6 +9,11 @@ any public Namecheap/Cloudflare handler. No shell execution or arbitrary paths.
 from __future__ import annotations
 
 from contextlib import closing
+from io import BytesIO
+import base64
+import hashlib
+import zipfile
+from urllib.parse import urlsplit
 from email.parser import BytesParser
 from email.policy import default
 from http import HTTPStatus
@@ -31,11 +36,12 @@ MAX_UPLOAD = 128 * 1024 * 1024
 PRESETS = {'h264': '.mp4', 'h265': '.mp4', 'webm': '.webm', 'prores': '.mov',
            'mp3': '.mp3', 'aac': '.m4a', 'wav': '.wav', 'flac': '.flac',
            'png': '.png', 'jpeg': '.jpg', 'webp': '.webp', 'tiff': '.tiff',
-           'obj': '.obj', 'dae': '.dae', 'stl': '.stl', 'ply': '.ply'}
+           'obj': '.obj', 'dae': '.dae', 'stl': '.stl', 'ply': '.ply', 'glb': '.glb'}
 LOCK = threading.RLock()
 RUNNING: dict[str, subprocess.Popen] = {}
 SEARCH_SCHEMA = 'cinterforge.cfconverter.search.v2'
 SEARCH_RELATIVE = Path('Databases/ConverterSearch/converter_search.db')
+MAX_DRAFT_UPLOAD = 32 * 1024 * 1024
 SEARCH_PROVIDERS = frozenset(('pd12m', 'objaverse', 'polyhaven', 'openclipart', 'heroicons',
                               'lucide', 'kenney', 'incompetech', 'mixamo'))
 
@@ -66,6 +72,106 @@ def _storage(environ: dict) -> Path:
     if builds:
         return Path(builds).resolve() / 'CreativeSuite/CFOS/Converter/Jobs'
     raise RuntimeError('Converter requires guest-local Builds or an explicit persistent job root')
+
+
+def _draft_root(environ: dict) -> Path:
+    """Private, non-publishable authoring handoff for Plugins Pack production."""
+    builds = environ.get('cfconverter.builds_root')
+    if not builds:
+        raise RuntimeError('Pack authoring requires a designated Builds root')
+    return Path(builds).resolve() / 'Intermediates/Packs/ConverterImports'
+
+
+def _draft_json(environ: dict) -> dict:
+    """Validate an authored JS Blockify result before writing it to Builds.
+
+    Converter never manufactures a Collection-ready Pack or bypasses a license
+    review. Only Plugins can promote these immutable draft inputs to Pack cards.
+    """
+    try:
+        length = int(environ.get('CONTENT_LENGTH', '0'))
+    except (ValueError, TypeError):
+        raise ValueError('Invalid Blockify upload length')
+    if not 0 < length <= MAX_DRAFT_UPLOAD:
+        raise ValueError('Blockify draft exceeds the 32 MiB upload limit')
+    raw = environ['wsgi.input'].read(length)
+    if len(raw) != length:
+        raise ValueError('Incomplete Blockify upload')
+    body = json.loads(raw)
+    if not isinstance(body, dict) or not isinstance(body.get('blockify'), dict):
+        raise ValueError('Blockify payload must be an object')
+    blockify = body['blockify']
+    if blockify.get('schema') != 'cinterforge-blockify-v3':
+        raise ValueError('Unsupported Blockify schema')
+    dims = blockify.get('dimensions')
+    if (not isinstance(dims, dict) or any(type(dims.get(a)) is not int or not 1 <= dims[a] <= 64
+                                         for a in ('width','height','depth'))
+            or dims['width'] * dims['height'] * dims['depth'] > 512):
+        raise ValueError('Blockify dimensions exceed the supported preview size')
+    voxels = blockify.get('base_voxels')
+    if not isinstance(voxels, list) or not voxels or len(voxels) > 500_000:
+        raise ValueError('Blockify draft needs 1–500,000 occupied voxels')
+    for voxel in voxels:
+        if (not isinstance(voxel, dict) or any(type(voxel.get(key)) not in (float, int)
+                or not (-1_000_000 <= voxel[key] <= 1_000_000) for key in ('x','y','z'))):
+            raise ValueError('Invalid Blockify voxel coordinates')
+    source = body.get('source') or {}
+    if not isinstance(source, dict):
+        raise ValueError('Invalid source provenance')
+    provenance = {key: str(source.get(key) or '')[:1024] for key in
+                  ('provider','asset_id','title','source_url','license','creator','source_name')}
+    uri = provenance['source_url']
+    if uri and (urlsplit(uri).scheme not in ('https','http') or not urlsplit(uri).hostname):
+        raise ValueError('Source provenance URL must be HTTP(S)')
+    preview = body.get('preview_png') or ''
+    if preview:
+        if not isinstance(preview, str) or not preview.startswith('data:image/png;base64,') or len(preview) > 4_000_000:
+            raise ValueError('Invalid Pack draft preview')
+        try:
+            png = base64.b64decode(preview.split(',',1)[1], validate=True)
+        except (ValueError, base64.binascii.Error):
+            raise ValueError('Invalid PNG encoding')
+        if not png.startswith(b'\x89PNG\r\n\x1a\n') or len(png) > 3_000_000:
+            raise ValueError('Invalid PNG preview')
+    else:
+        png = b''
+    return {'blockify': blockify, 'provenance': provenance, 'preview': png}
+
+
+def _create_draft(environ: dict) -> dict:
+    payload = _draft_json(environ)
+    draft_id = uuid4().hex
+    root = _draft_root(environ)
+    root.mkdir(parents=True, exist_ok=True)
+    title = _safe_name(payload['provenance']['title'] or payload['provenance']['source_name'] or 'Blockify Asset')
+    pack = {'schema':'cinterforge.pack.v1', 'pack_id': 'ConverterDraft-' + draft_id,
+            'display_name': title, 'status':'authoring', 'publishable':False,
+            'producer':'CinterForgeConverter', 'owner':'CinterForgePlugins',
+            'cards':[], 'requires_plugins_build_stage_test':True,
+            'payload':{'blockify':'Blockify/base.blockify.json',
+                       'provenance':'Source/provenance.json',
+                       'preview':'Preview/preview.png' if payload['preview'] else None}}
+    files = {'pack.json': json.dumps(pack,indent=2,sort_keys=True).encode('utf-8'),
+             'Blockify/base.blockify.json':json.dumps(payload['blockify'],separators=(',',':')).encode('utf-8'),
+             'Source/provenance.json':json.dumps(payload['provenance'],indent=2,sort_keys=True).encode('utf-8')}
+    if payload['preview']:
+        files['Preview/preview.png'] = payload['preview']
+    files['source-manifest.json'] = json.dumps({'schema':'cinterforge.converter.pack-draft.v1',
+        'status':'authoring', 'publishable':False,
+        'files':{key:hashlib.sha256(data).hexdigest() for key,data in sorted(files.items())}},
+        indent=2,sort_keys=True).encode('utf-8')
+    destination = root / (draft_id + '.zip')
+    temporary = root / (draft_id + '.partial')
+    try:
+        with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for name, data in sorted(files.items()):
+                archive.writestr(name, data)
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return {'id':draft_id, 'status':'authoring', 'publishable':False,
+            'download':'/creative-suite/media-encoder/api/blockify/draft/'+draft_id,
+            'bytes':destination.stat().st_size}
 
 
 def _search_db(environ: dict) -> Path:
@@ -424,6 +530,23 @@ def application(environ, start_response):
             # SVGs are untrusted content. Restrict scripts and cross-origin loads.
             return _reply(start_response, 200, content, binary=True, method=method,
                           content_type='image/svg+xml')
+        if method == 'POST' and sub == '/gallery/refresh':
+            builds = environ.get('cfconverter.builds_root')
+            if not builds:
+                raise RuntimeError('Gallery refresh needs the designated Builds root')
+            from api.asset_gallery import generate
+            return _reply(start_response, 200, {'ok': True, **generate(Path(builds)),
+                                                  'open': '/asset-gallery'}, method=method)
+        if method == 'POST' and sub == '/blockify/draft':
+            return _reply(start_response, 201, _create_draft(environ), method=method)
+        draft = re.fullmatch(r'/blockify/draft/([0-9a-f]{32})', sub)
+        if method in ('GET', 'HEAD') and draft:
+            path = _draft_root(environ) / (draft.group(1) + '.zip')
+            if not path.is_file() or path.is_symlink():
+                raise FileNotFoundError('Unknown Blockify draft')
+            return _reply(start_response, 200, path.read_bytes(), binary=True,
+                          filename='ConverterDraft-'+draft.group(1)+'.zip', method=method,
+                          content_type='application/zip')
         if method in ('GET', 'HEAD') and sub == '/jobs':
             return _reply(start_response, 200, {'key': KEY, 'jobs': _all_jobs(storage),
                 'converter': bool(_cli()), **_installed_engines()}, method=method)

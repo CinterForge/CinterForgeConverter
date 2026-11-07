@@ -38,9 +38,34 @@ final class ConverterApplication: NSObject, NSApplicationDelegate {
 
     private func startLocalServer() {
         guard let resources = Bundle.main.resourceURL,
-              let builds = buildsRoot(),
               let macos = Bundle.main.executableURL?.deletingLastPathComponent() else {
-            fail("Set CINTER_BUILDS_ROOT to the designated Builds directory when running outside the staged Builds tree.")
+            fail("Converter application resources are missing.")
+            return
+        }
+        let env = ProcessInfo.processInfo.environment
+        let developmentBuilds = buildsRoot()
+        let dataRoot: URL
+        if let builds = developmentBuilds {
+            dataRoot = builds
+        } else if let steamapps = env["CINTER_STEAMAPPS_ROOT"], !steamapps.isEmpty {
+            // OS-provisioned runtime storage. No writes inside the signed .app.
+            dataRoot = URL(fileURLWithPath: steamapps, isDirectory: true)
+                .appendingPathComponent("CinterForge/Converter", isDirectory: true)
+        } else {
+            fail("Converter requires an OS-provisioned CINTER_STEAMAPPS_ROOT for installed runtime data. Debug builds use the sibling Builds directory.")
+            return
+        }
+        let shippedPython = resources.appendingPathComponent("Runtime/bin/python3")
+        let python: URL
+        let pythonArguments: [String]
+        if FileManager.default.isExecutableFile(atPath: shippedPython.path) {
+            python = shippedPython
+            pythonArguments = []
+        } else if developmentBuilds != nil {
+            python = URL(fileURLWithPath: "/usr/bin/env")
+            pythonArguments = ["python3"]
+        } else {
+            fail("Converter release is missing its verified Python runtime; development Python cannot be used for an installed release.")
             return
         }
         let localServer = resources.appendingPathComponent("ConverterLocalServer.py")
@@ -55,9 +80,34 @@ final class ConverterApplication: NSObject, NSApplicationDelegate {
         let runner = Process()
         // Development runtime dependency: release packaging must bundle a verified
         // Python runtime before being marked self-contained for distribution.
-        runner.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        runner.arguments = ["python3", localServer.path, "--builds", builds.path,
+        runner.executableURL = python
+        runner.arguments = pythonArguments + [localServer.path, "--builds", dataRoot.path,
                             "--frontend", frontend.path, "--cli", cli.path]
+        var variables = env
+        // Finder-launched apps do not normally inherit a shell's Homebrew PATH.
+        // Use Converter Setup's recorded engine locations for developer builds;
+        // packaged release engines remain discoverable beside ConverterCLI.
+        if let builds = developmentBuilds {
+            let engineManifest = builds.appendingPathComponent("CreativeSuite/SDKs/cfconverter/mac/manifest.json")
+            if let data = try? Data(contentsOf: engineManifest),
+               let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let engines = manifest["engines"] as? [String: [String: Any]] {
+                let names = ["ffmpeg": "CFCONVERTER_FFMPEG", "ffprobe": "CFCONVERTER_FFPROBE",
+                             "magick": "CFCONVERTER_MAGICK", "assimp": "CFCONVERTER_ASSIMP"]
+                for (engineName, variableName) in names {
+                    if let declared = engines[engineName]?["path"] as? String,
+                       declared.hasPrefix("/"),
+                       FileManager.default.isExecutableFile(atPath: declared) {
+                        variables[variableName] = declared
+                    }
+                }
+            }
+        }
+        let bundledSearch = resources.appendingPathComponent("Databases/ConverterSearch/converter_search.db")
+        if FileManager.default.fileExists(atPath: bundledSearch.path) {
+            variables["CFCONVERTER_SEARCH_DB"] = bundledSearch.path
+        }
+        runner.environment = variables
         runner.currentDirectoryURL = resources
         let output = Pipe()
         runner.standardOutput = output

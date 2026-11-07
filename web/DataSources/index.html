@@ -38,6 +38,15 @@ main { padding-top: 64px; }
 const form=document.getElementById('search-form'), input=document.getElementById('search-input'), status=document.getElementById('search-status'), results=document.getElementById('search-results');
 function esc(value){return String(value??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 let activeAudio=null,activeButton=null;
+let blockifyCandidates=[];
+results.addEventListener('click', event => {
+  const use = event.target.closest('.result-blockify');
+  if (!use) return;
+  const candidate = blockifyCandidates[Number(use.dataset.index)];
+  if (!candidate) return;
+  sessionStorage.setItem('cfconverter.selectedAsset.v1', JSON.stringify(candidate));
+  location.href = '/Blockify/';
+});
 function safeExternal(value){
   const raw=String(value||'').trim();
   try{const url=new URL(raw);return ['https:','http:'].includes(url.protocol)?url.href:'';}catch(_){return '';}
@@ -48,14 +57,17 @@ function browserMediaUrl(value){
   return safeExternal(raw);
 }
 function wireAudioPreviews(){document.querySelectorAll('.result-play').forEach(button=>button.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();const url=button.dataset.audio;if(!url)return;if(activeAudio&&activeButton===button&&!activeAudio.paused){activeAudio.pause();button.textContent='▶';button.classList.remove('playing');return;}if(activeAudio){activeAudio.pause();if(activeButton){activeButton.textContent='▶';activeButton.classList.remove('playing');}}activeAudio=new Audio(url);activeButton=button;button.textContent='■';button.classList.add('playing');activeAudio.addEventListener('ended',()=>{button.textContent='▶';button.classList.remove('playing');});activeAudio.addEventListener('error',()=>{button.textContent='!';button.classList.remove('playing');button.title='Audio preview failed to load';});activeAudio.play().catch(()=>{button.textContent='!';button.classList.remove('playing');});}));}
-form.addEventListener('submit' ,async(event)=>{event.preventDefault();const q=input.value.trim();if(!q)return;status.textContent='Searching prepared data sources…';results.innerHTML='';try{const response=await fetch('/creative-suite/media-encoder/api/search?q='+encodeURIComponent(q));const data=await response.json();if(!response.ok)throw new Error(data.error||response.statusText);let count=0;results.innerHTML=data.sources.map(group=>{count+=group.results.length;const items=group.results.map(item=>{const safeHref=safeExternal(item.source_url);const href=safeHref?` href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer"`:'';const thumbnailUrl=browserMediaUrl(item.thumbnail_url);const audioUrl=browserMediaUrl(item.audio_url);const isAudio=String(item.mime_type||'').startsWith('audio')||['kenney','incompetech'].includes(String(group.provider||'').toLowerCase());const thumb=isAudio?`<button type="button" class="result-play" data-audio="${esc(audioUrl)}" aria-label="Play audio preview" title="${audioUrl?'Play preview':'No MP3 preview available'}">▶</button>`:(thumbnailUrl?`<img class="result-thumb" src="${esc(thumbnailUrl)}" alt="" loading="lazy" onerror="this.outerHTML='<div class=&quot;result-thumb-empty&quot;>No preview</div>'">`:`<div class="result-thumb-empty">No preview</div>`);return `<a class="result"${href}>${thumb}<div class="result-copy"><div class="result-title">${esc(item.title)}</div><div class="result-meta">${esc(item.license)}${item.creator?' · '+esc(item.creator):''}</div></div></a>`}).join('');return `<div class="result-group"><h3>${esc(group.provider)}</h3>${group.error?`<div class="result-error">${esc(group.error)}</div>`:`<div class="result-list">${items||'<span>No matches</span>'}</div>`}</div>`}).join('');status.textContent=`${count} displayed matches for “${q}”`;wireAudioPreviews(); }catch(error){status.textContent='Search server unavailable: '+error.message;}});
+form.addEventListener('submit' ,async(event)=>{event.preventDefault();const q=input.value.trim();if(!q)return;status.textContent='Searching prepared data sources…';results.innerHTML='';blockifyCandidates=[];try{const response=await fetch('/creative-suite/media-encoder/api/search?q='+encodeURIComponent(q));const data=await response.json();if(!response.ok)throw new Error(data.error||response.statusText);let count=0;results.innerHTML=data.sources.map(group=>{count+=group.results.length;const items=group.results.map(item=>{const safeHref=safeExternal(item.source_url);const href=safeHref?` href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer"`:'';const thumbnailUrl=browserMediaUrl(item.thumbnail_url);const audioUrl=browserMediaUrl(item.audio_url);const isAudio=String(item.mime_type||'').startsWith('audio')||['kenney','incompetech'].includes(String(group.provider||'').toLowerCase());const thumb=isAudio?`<button type="button" class="result-play" data-audio="${esc(audioUrl)}" aria-label="Play audio preview" title="${audioUrl?'Play preview':'No MP3 preview available'}">▶</button>`:(thumbnailUrl?`<img class="result-thumb" src="${esc(thumbnailUrl)}" alt="" loading="lazy" onerror="this.outerHTML='<div class=&quot;result-thumb-empty&quot;>No preview</div>'">`:`<div class="result-thumb-empty">No preview</div>`);const isModel=String(item.mime_type||'').startsWith('model/') || ['model','models','character'].includes(String(item.kind||'').toLowerCase());
+const index=blockifyCandidates.length;
+if(isModel)blockifyCandidates.push({...item,provider:group.provider});
+return `<div class="result">${thumb}<div class="result-copy"><div class="result-title">${esc(item.title)}</div><div class="result-meta">${esc(item.license)}${item.creator?' · '+esc(item.creator):''}</div>${safeHref?`<a href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer">Open source</a>`:''}${isModel?`<button type="button" class="result-blockify" data-index="${index}">Use in Blockify</button>`:''}</div></div>`}).join('');return `<div class="result-group"><h3>${esc(group.provider)}</h3>${group.error?`<div class="result-error">${esc(group.error)}</div>`:`<div class="result-list">${items||'<span>No matches</span>'}</div>`}</div>`}).join('');status.textContent=`${count} displayed matches for “${q}”`;wireAudioPreviews(); }catch(error){status.textContent='Search server unavailable: '+error.message;}});
 </script><script>
 const databaseButtons=[...document.querySelectorAll('.database-action')];
 for (const button of databaseButtons) {
   button.disabled=true;
-  button.textContent='Provided by Plugins Setup';
+  button.textContent='Built by Converter Setup';
   const provider=button.dataset.provider;
   const status=document.querySelector(`[data-database-status="${provider}"]`);
-  if(status)status.textContent='Search data is provisioned outside Converter; this interface is read-only.';
+  if(status)status.textContent='One consolidated local database is produced by Converter Setup; this interface is read-only.';
 }
 </script></body></html>

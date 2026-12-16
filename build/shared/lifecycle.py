@@ -136,8 +136,8 @@ def build(repo: Path, builds: Path, platform: str, args) -> None:
     vendor = browser if all((browser / f).is_file() for f in ('babylon.js','babylonjs.loaders.min.js')) else None
     if vendor is None and not args.allow_partial:
         raise RuntimeError('Pinned Babylon browser dependencies not installed; run ./CC setup web')
-    build_web(repo, builds, browser=vendor)
     if platform == 'web':
+        build_web(repo, builds, browser=vendor, require_all_platforms=not args.allow_partial)
         return
     if not _host(platform) and not args.toolchain:
         raise RuntimeError(f'Cannot compile {platform} from this host without a configured cross-toolchain')
@@ -184,6 +184,11 @@ def build(repo: Path, builds: Path, platform: str, args) -> None:
     if not _host(platform):
         raise RuntimeError(f'Cross-platform binary produced but native {platform} smoke must run on a matching host')
     smoke = _smoke(executable, require_engines=False, builds=builds)
+    from api.suite_formats import cache_reference
+    cache_reference(builds, platform, allow_partial=args.allow_partial)
+    # Each native build can finish independently; only the public web build
+    # requires the complete three-platform inventory.
+    build_web(repo, builds, browser=vendor, require_all_platforms=False)
     complete = all(smoke['engines'].get(engine) for engine in ('FFmpeg','Assimp','ImageMagick'))
     receipt = {'key':'cfconverter','platform':platform,'version':'2026','sha256':_digest(executable),
                'release_ready': complete,
@@ -192,6 +197,7 @@ def build(repo: Path, builds: Path, platform: str, args) -> None:
     print(f'[CC build] Native Converter built and basic smoke passed: {executable}', flush=True)
     if any(not smoke['engines'].get(engine) for engine in ('FFmpeg','Assimp','ImageMagick')):
         print('[CC build] WARNING: media engine requirements incomplete; native release cannot stage.',flush=True)
+
 
 
 def stage(repo: Path, builds: Path, platform: str, args) -> None:
@@ -214,7 +220,7 @@ def test(repo: Path, builds: Path, platform: str, args) -> None:
             raise RuntimeError('Invalid Converter WebApp manifest')
         for expected in ('frontend/ifplayer/blockify/CIFBlockify.js',
                          'frontend/ifplayer/blockify/CIFBlockifyBatch.js',
-                         'ConverterAPI.py'):
+                         'frontend/formats.json', 'ConverterAPI.py'):
             if not (built/expected).is_file():
                 raise RuntimeError(f'Incomplete Converter WebApp: {expected}')
         return

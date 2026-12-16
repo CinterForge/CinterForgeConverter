@@ -382,7 +382,7 @@ class ConverterTests(unittest.TestCase):
         vendor.mkdir()
         for name in ('babylon.js','babylonjs.loaders.min.js'):
             (vendor/name).write_text('/* test-only browser dependency */')
-        build_web(HERE,self.builds,browser=vendor)
+        build_web(HERE,self.builds,browser=vendor,require_all_platforms=False)
         built=self.builds/'CreativeSuite/Built/cfconverter/mac/2026/Output'
         built.mkdir(parents=True)
         binary=built/'Converter'
@@ -753,9 +753,76 @@ class ConverterTests(unittest.TestCase):
         self.assertFalse(receipt['release_ready'], 'Until Minecraft handlers are linked, no complete release')
         self.assertIn('FFmpeg', receipt['native_build_smoke']['engines'])
         self.assertIn('ImageMagick', receipt['native_build_smoke']['engines'])
+        # The normal Build must write the capability receipt without any
+        # separate lifecycle operation. A partial fixture is not a release.
+        caps = json.loads((binary.parent.parent / 'caps.json').read_text())
+        self.assertEqual(caps['platform'], 'linux')
+        self.assertTrue(caps['formats'])
+
+    def test_caps_capture_native_engines_and_combine_three_platforms(self):
+        from api import suite_formats as formats
+        receipts = {}
+        for target in formats.PLATFORMS:
+            engines = {}
+            for name, key in formats.ENGINES.items():
+                binary = self.root / target / key
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.write_bytes((target + key).encode())
+                binary.chmod(0o755)
+                engines[key] = {'path': str(binary), 'sha256': hashlib.sha256(binary.read_bytes()).hexdigest()}
+            receipt = self.builds / 'CreativeSuite/SDKs/cfconverter' / target / 'manifest.json'
+            receipt.parent.mkdir(parents=True, exist_ok=True)
+            receipt.write_text(json.dumps({'schema': 'cinterforge.cfconverter.engines.v1',
+                                          'platform': target, 'engines': engines}))
+            def query(command):
+                self.assertEqual(Path(command[0]).parent.name, target)
+                if command[1:] == ['-hide_banner', '-formats']:
+                    return ' DE wav WAVE audio\n'
+                if command[1:] == ['identify', '-list', 'format']:
+                    return ' PNG* PNG rw- Portable Network Graphics\n'
+                if command[1:] == ['listext']:
+                    return '*.obj;*.fbx'
+                if command[1:] == ['listexport']:
+                    return 'obj\nply\n'
+                if command[1:] == ['exportinfo', 'obj']:
+                    return 'file extension: obj\ndescription: Wavefront OBJ'
+                if command[1:] == ['exportinfo', 'ply']:
+                    return 'file extension: ply\ndescription: Stanford Polygon'
+                self.fail(str(command))
+            with patch.object(formats, 'host_platform', return_value=target), \
+                 patch.object(formats, '_execute', side_effect=query), \
+                 patch.dict(os.environ, {}, clear=True):
+                path = formats.cache_reference(self.builds, target)
+                self.assertEqual(path, formats.caps_path(self.builds, target))
+            receipts[target] = path.read_bytes()
+            data = json.loads(receipts[target])
+            self.assertTrue(data['complete'])
+            self.assertEqual(data['counts'], {'FFmpeg': 1, 'ImageMagick': 1, 'Assimp': 3})
+            self.assertNotIn(str(self.root), receipts[target].decode())
+            for previous, content in receipts.items():
+                self.assertEqual(formats.caps_path(self.builds, previous).read_bytes(), content)
+        with patch.object(formats, '_execute', side_effect=AssertionError('Web build must not run native engines')):
+            combined = formats.combine_references(self.builds, require_all=True)
+            output = build_web(HERE, self.builds)
+        self.assertEqual(set(combined['platforms']), set(formats.PLATFORMS))
+        self.assertEqual(json.loads((output / 'frontend/formats.json').read_text()), combined)
+        with patch.object(formats, 'host_platform', return_value='mac'):
+            with self.assertRaisesRegex(RuntimeError, 'matching native host'):
+                formats.cache_reference(self.builds, 'win')
+        formats.caps_path(self.builds, 'win').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'Missing win Converter caps'):
+            formats.combine_references(self.builds, require_all=True)
+        self.assertEqual(set(formats.combine_references(self.builds, require_all=False)['platforms']), {'mac', 'linux'})
+
+    def test_caps_reject_incomplete_native_receipt(self):
+        from api import suite_formats as formats
+        with patch.object(formats, 'host_platform', return_value='linux'):
+            with self.assertRaisesRegex(RuntimeError, 'Missing native Converter Setup engine receipt'):
+                formats.cache_reference(self.builds, 'linux')
+        self.assertFalse(formats.caps_path(self.builds, 'linux').exists())
 
     def test_key_frontend_and_api_zip(self):
-        output = build_web(HERE, self.builds)
+        output = build_web(HERE, self.builds, require_all_platforms=False)
         self.assertEqual(json.loads((output / 'manifest.json').read_text())['key'], 'cfconverter')
         self.assertTrue(json.loads((output / 'manifest.json').read_text())['standalone_frontend'])
         for name in ('CIFBlockify.js', 'CIFBlockifyPreview.js',

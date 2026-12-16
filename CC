@@ -14,7 +14,7 @@ stage="$1"; platform="$2"; shift 2
 case "$stage" in setup|build|stage|test|all) ;; *) echo "Unknown lifecycle stage: $stage" >&2; exit 64;; esac
 case "$platform" in
   mac|linux)
-    if [[ "$stage" == all ]]; then exec python3 "$root/build/shared/lifecycle.py" all "$platform" "$@"; fi
+    if [[ "$stage" == all ]]; then exec python3 "$root/build/shared/lifecycle.py" "$stage" "$platform" "$@"; fi
     exec "$root/build/$platform/$stage.sh" "$@" ;;
   win) exec python3 "$root/build/shared/lifecycle.py" "$stage" win "$@" ;;
   web) exec python3 "$root/build/shared/lifecycle.py" "$stage" web "$@" ;;

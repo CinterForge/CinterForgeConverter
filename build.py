@@ -15,6 +15,8 @@ from pathlib import Path
 import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
 import zlib
 from urllib.parse import quote, urlsplit
 import tempfile
@@ -195,6 +197,115 @@ SEARCH_SOURCES = {
     'mixamo': 'MixamoSearch/mixamo_index.db',
 }
 SEARCH_OUTPUT = 'Databases/ConverterSearch/converter_search.db'
+
+
+# Build-only dependencies for provider acquisition and indexing. These belong
+# to the host producer interpreter, not the shipped RuntimeEnv.
+DATABASE_DEPENDENCIES = (
+    ('pyarrow', 'pyarrow.parquet', 'pyarrow==19.0.1'),
+    ('objaverse', 'objaverse', 'objaverse==0.1.7'),
+    ('huggingface_hub', 'huggingface_hub', 'huggingface_hub==0.34.4'),
+)
+
+
+def setup_database_dependencies() -> None:
+    """Provision missing producer modules once in the selected host Python."""
+    from importlib.util import find_spec
+
+    missing = [package for module, _, package in DATABASE_DEPENDENCIES
+               if find_spec(module) is None]
+    if missing:
+        subprocess.run([sys.executable, '-m', 'pip', '--disable-pip-version-check',
+                        '--no-input', 'install', *missing], check=True)
+    verify_database_dependencies()
+
+
+def verify_database_dependencies() -> None:
+    """Fail before downloading metadata if the producer Python is incomplete."""
+    imports = '; '.join(f'import {module}' for _, module, _ in DATABASE_DEPENDENCIES)
+    subprocess.run([sys.executable, '-B', '-c', imports], check=True)
+    print('[Converter databases] Host Python dependencies verified', flush=True)
+
+
+def _provider_command(repo: Path, builds: Path, provider: str) -> list[str]:
+    source = repo / 'build/data/indexing' / f'build_{provider}_index.py'
+    if not source.is_file():
+        raise FileNotFoundError(f'Missing Converter provider builder: {source}')
+    return [sys.executable, '-B', str(source), '--output',
+            str(builds / 'Databases' / SEARCH_SOURCES[provider])]
+
+
+def _mixamo_needs_metadata_upgrade(output: Path) -> bool:
+    """Recognize only a completed legacy index; corruption is not migration."""
+    with sqlite3.connect(output.resolve().as_uri() + '?mode=ro', uri=True) as db:
+        meta = dict(db.execute('SELECT key,value FROM meta'))
+        if meta.get('schema') not in ('cinterforge.mixamo-search-index.v3',
+                                     'cinterforge.mixamo-search-index.v4'):
+            return False
+        if meta.get('complete') != '1':
+            return False
+        if meta.get('schema') == 'cinterforge.mixamo-search-index.v4' and meta.get('revision') not in (None, '', 'unknown'):
+            return False
+        animations = db.execute('SELECT COUNT(*) FROM animations').fetchone()[0]
+        characters = db.execute('SELECT COUNT(*) FROM characters').fetchone()[0]
+        return animations > 2000 and characters > 50
+
+
+def build_provider_indexes(repo: Path, builds: Path, *, verify_only: bool = False) -> None:
+    """Build or validate each independent database using its existing owner.
+
+    Missing indexes are acquired once. Existing indexes must pass their own
+    readiness probe; corrupt inputs are never silently replaced. The two
+    dataset-backed indexes acquire their original pinned source subsets only
+    when necessary. No unified DB or model training is needed by Plugins.
+    """
+    if not verify_only:
+        verify_database_dependencies()
+    import os
+    environment = dict(os.environ, CINTER_BUILDS_ROOT=str(builds),
+                       PYTHONDONTWRITEBYTECODE='1')
+    server = repo.parent / 'CinterForgeServer'
+    environment['PYTHONPATH'] = os.pathsep.join([str(server), environment.get('PYTHONPATH', '')])
+    # Keep the Objaverse library's cache outside source checkouts.
+    environment.setdefault('XDG_CACHE_HOME', str(builds / 'Intermediates/Converter/Cache'))
+    helper = repo.parent / 'CinterForgePlugins/pipeline/setup/models/huggingface_snapshot_subset.py'
+    for provider, relative in SEARCH_SOURCES.items():
+        output = builds / 'Databases' / relative
+        command = _provider_command(repo, builds, provider)
+        print(f'[Converter databases] {provider}: {output}', flush=True)
+        upgrade = (not verify_only and provider == 'mixamo' and output.is_file()
+                   and _mixamo_needs_metadata_upgrade(output))
+        if upgrade:
+            print(f'[Converter databases] Upgrading legacy Mixamo metadata index: {output}', flush=True)
+        if not verify_only and (not output.is_file() or upgrade):
+            if provider in ('pd12m', 'mixamo'):
+                dataset = 'PD12M' if provider == 'pd12m' else 'Mixamo'
+                checkout = builds / 'InteractiveFiction/MaintainerTools' / dataset / 'repo'
+                if provider == 'pd12m':
+                    training = subprocess.run(command + ['--has-training-source'], env=environment, cwd=repo, check=False)
+                    if training.returncode not in (0, 1):
+                        training.check_returncode()
+                    if training.returncode == 1:
+                        subprocess.run([sys.executable, '-B', str(helper), '--repo-id', 'Spawning/PD12M',
+                                        '--revision', 'cc777e23d7ec85bc1fb62f135b2305427917a88c',
+                                        '--local-dir', str(checkout), '--allow', 'metadata/*.parquet',
+                                        '--min-files', '124'], env=environment, cwd=repo, check=True)
+                    command += ['--metadata-root', str(checkout / 'metadata')]
+                else:
+                    subprocess.run([sys.executable, '-B', str(helper), '--repo-id', 'Linzhan/Mixamo-Animations-Characters',
+                                    '--revision', '7f134bc734557b1d9516cb476d25ea1f577e45c1',
+                                    '--local-dir', str(checkout), '--allow', 'characters.csv',
+                                    '--record-repo-files',
+                                    '--allow', 'animation_motion_frames.json', '--allow', 'animation_motion_prompts.json',
+                                    '--min-files', '3', '--max-workers', '1'], env=environment, cwd=repo, check=True)
+                    command += ['--repo', str(checkout)]
+                    if upgrade:
+                        command.append('--force')
+            subprocess.run(command, env=environment, cwd=repo, check=True)
+        if not output.is_file() or output.stat().st_size < 4096:
+            raise RuntimeError(f'Missing or incomplete {provider} database: {output}')
+        subprocess.run(_provider_command(repo, builds, provider) + ['--check-ready'],
+                       env=environment, cwd=repo, check=True)
 
 
 def _search_ready(path: Path) -> bool:
@@ -441,7 +552,7 @@ def build_search(builds: Path, *, providers=None, target_mib: int = 2048) -> Pat
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['web', 'platform', 'setup'])
+    parser.add_argument('action', choices=['web', 'platform', 'setup', 'databases', 'test-databases', 'setup-databases'])
     parser.add_argument('--platform', choices=sorted(PLATFORMS))
     parser.add_argument('--providers', nargs='+', choices=tuple(SEARCH_SOURCES), help='Explicit source subset for testing; default requires every provider')
     parser.add_argument('--target-mib', type=int, default=2048)
@@ -452,6 +563,10 @@ def main() -> int:
     builds = (args.builds or repo.parent / 'Builds').resolve()
     if args.action == 'web':
         build_web(repo, builds)
+    elif args.action == 'setup-databases':
+        setup_database_dependencies()
+    elif args.action in ('databases', 'test-databases'):
+        build_provider_indexes(repo, builds, verify_only=args.action == 'test-databases')
     elif args.action == 'setup':
         build_search(builds, providers=args.providers, target_mib=args.target_mib)
     else:

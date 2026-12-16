@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the local Mixamo animation + character search index from a repo checkout."""
+"""Build the local Mixamo animation + character search index from pinned repository metadata."""
 from __future__ import annotations
 import argparse,csv,json,sqlite3
 from pathlib import Path
@@ -9,7 +9,7 @@ _SERVER_ROOT = Path(__file__).resolve().parents[3]
 if str(_SERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(_SERVER_ROOT))
 from cf.io.CinterIO import cinterforgeBuildsRootPath
-DATASET_ID='Linzhan/Mixamo-Animations-Characters'; SCHEMA='cinterforge.mixamo-search-index.v3'
+DATASET_ID='Linzhan/Mixamo-Animations-Characters'; SCHEMA='cinterforge.mixamo-search-index.v4'
 def root(): return Path(__file__).resolve().parents[4]
 def text(v): return str(v or '').strip()
 def load_json(p):
@@ -17,7 +17,7 @@ def load_json(p):
     v=json.loads(p.read_text(encoding='utf-8')); return v if isinstance(v,dict) else {}
 
 def source_revision(repo):
-    marker=repo/'.cinterforge_source.json'
+    marker=repo/'cinterforge_source.json'
     if marker.is_file():
         try:
             data=json.loads(marker.read_text(encoding='utf-8'))
@@ -41,9 +41,15 @@ def ready(output,repo):
         return ok,animations,characters,revision
     except Exception:
         return False,0,0,revision
+def repository_files(repo):
+    files = json.loads((repo / 'cinterforge_repo_files.json').read_text(encoding='utf-8'))
+    if not isinstance(files, list) or any(not isinstance(name, str) for name in files):
+        raise RuntimeError('Invalid Mixamo repository file inventory')
+    return set(files)
+
 def animation_rows(repo):
     prompts=load_json(repo/'animation_motion_prompts.json'); frames=load_json(repo/'animation_motion_frames.json')
-    files=sorted((repo/'animation_motion').glob('*.fbx'))
+    files=sorted(Path(name) for name in repository_files(repo) if name.startswith('animation_motion/') and name.endswith('.fbx') and len(Path(name).parts)==2)
     if len(files)<2000: raise RuntimeError(f'Mixamo checkout incomplete: only {len(files)} animation FBX files')
     out=[]
     for f in files:
@@ -58,10 +64,12 @@ def character_rows(repo):
     csvp=repo/'characters.csv'
     if not csvp.is_file(): raise RuntimeError(f'Mixamo character metadata missing: {csvp}')
     out=[]
+    files = repository_files(repo)
     with csvp.open('r',encoding='utf-8-sig',newline='') as h:
         for r in csv.DictReader(h):
-            name=text(r.get('name')); uid=text(r.get('uuid') or name); original=text(r.get('file')); glb=repo/'character_refined_glb'/(Path(original).stem+'.glb')
-            f=str(glb.relative_to(repo)) if glb.is_file() else original
+            name=text(r.get('name')); uid=text(r.get('uuid') or name); original=text(r.get('file')); glb='character_refined_glb/'+Path(original).stem+'.glb'
+            f=glb if glb in files else original
+            if f not in files: continue
             if not name or not f: continue
             try: bones=int(r.get('bone_count') or 0)
             except: bones=0
@@ -71,7 +79,11 @@ def character_rows(repo):
     return out
 def build(output,repo,force):
     rev=source_revision(repo)
+    if not rev or rev == 'unknown':
+        raise RuntimeError(f'Mixamo source revision is missing: {repo}')
     ar=animation_rows(repo); cr=character_rows(repo)
+    if len(ar) <= 2000 or len(cr) <= 50:
+        raise RuntimeError(f'Mixamo source inventory incomplete: {len(ar)} animations, {len(cr)} characters')
     output.parent.mkdir(parents=True,exist_ok=True); tmp=output.with_suffix('.db.tmp'); tmp.unlink(missing_ok=True)
     db=sqlite3.connect(tmp); db.executescript("""PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
 CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -81,7 +93,7 @@ CREATE TABLE characters(rowid INTEGER PRIMARY KEY,character_id TEXT UNIQUE,file 
 CREATE VIRTUAL TABLE characters_fts USING fts5(name,content='characters',content_rowid='rowid');""")
     db.executemany('INSERT INTO animations(motion_id,file,prompt,description,text,frames) VALUES(?,?,?,?,?,?)',ar); db.execute("INSERT INTO animations_fts(animations_fts) VALUES('rebuild')")
     db.executemany('INSERT INTO characters(character_id,file,name,bone_count,covers_animation_rig) VALUES(?,?,?,?,?)',cr); db.execute("INSERT INTO characters_fts(characters_fts) VALUES('rebuild')")
-    meta={'schema':SCHEMA,'dataset':DATASET_ID,'revision':rev,'complete':'1','animation_count':str(len(ar)),'character_count':str(len(cr)),'asset_root':str(repo)}
+    meta={'schema':SCHEMA,'dataset':DATASET_ID,'revision':rev,'complete':'1','animation_count':str(len(ar)),'character_count':str(len(cr))}
     db.executemany('INSERT INTO meta(key,value) VALUES(?,?)',meta.items()); db.commit(); db.close(); tmp.replace(output)
     print(f'[mixamo-index] Ready: {output} ({len(ar):,} animations, {len(cr):,} characters, revision={rev})',flush=True)
 def main():
@@ -96,13 +108,22 @@ def main():
     r = args.repo if args.repo is not None else builds_root / 'InteractiveFiction/MaintainerTools/Mixamo/repo'
     a = args
     if a.check_ready:
-        if not o.is_file() or o.stat().st_size < 4096: return 1
-        try:
-            db=sqlite3.connect(o); meta=dict(db.execute('SELECT key,value FROM meta')); animations=int(db.execute('SELECT COUNT(*) FROM animations').fetchone()[0]); characters=int(db.execute('SELECT COUNT(*) FROM characters').fetchone()[0]); db.close()
-            if meta.get('schema')==SCHEMA and meta.get('complete')=='1' and animations>2000 and characters>50:
-                print(f'[mixamo-index] Current index already ready: {o} ({animations:,} animations, {characters:,} characters, revision={meta.get("revision","unknown")})',flush=True); return 0
-        except Exception: pass
-        return 1
+        if not o.is_file() or o.stat().st_size < 4096:
+            raise SystemExit(f'[mixamo-index] ERROR: missing or incomplete database: {o}')
+        with sqlite3.connect(o.resolve().as_uri() + '?mode=ro', uri=True) as db:
+            meta = dict(db.execute('SELECT key,value FROM meta'))
+            animations = db.execute('SELECT COUNT(*) FROM animations').fetchone()[0]
+            characters = db.execute('SELECT COUNT(*) FROM characters').fetchone()[0]
+        revision = meta.get('revision', 'unknown')
+        if (meta.get('schema') != SCHEMA or meta.get('complete') != '1'
+                or animations <= 2000 or characters <= 50 or revision in ('', 'unknown')):
+            raise SystemExit(f'[mixamo-index] ERROR: {o}: schema={meta.get("schema")}, '
+                             f'complete={meta.get("complete")}, revision={revision}, '
+                             f'animations={animations}, characters={characters}; expected {SCHEMA} '
+                             'with pinned source metadata and complete counts')
+        print(f'[mixamo-index] Current index already ready: {o} ({animations:,} animations, '
+              f'{characters:,} characters, revision={revision})', flush=True)
+        return 0
     if not r.is_dir(): raise SystemExit(f'[mixamo-index] ERROR: maintainer checkout missing: {r}')
     ok,animations,characters,revision=ready(o,r)
     if ok and not a.force:

@@ -1,23 +1,33 @@
 # CinterForge Converter
 
-CinterForge Converter is a macOS-first conversion application combining the original Creative Suite Media Encoder HTML/JavaScript interface, the existing Babylon.js Blockify engine, and local asset search with a native command-line conversion backend. The source repository also contains the authored CraftMaster Minecraft format handlers.
+**Plan checkpoint: December 16, 2026 (Drop 83 delivered; Drop 84 unfinished).** The target contracts below supersede conflicting older design text. They are not release certification. Current native evidence: Terminal compiled on macOS; Stories published; Plugins built, staged and tested before R2 publication failed; Assets sync conflict, UCReg separation, end-to-end Plugins publication and installed Terminal launch remain open. Do not publish or expose unfinished features as available.
+
+### Integrated WebApp and Converter (target and current gap)
+
+`cinterforge_website` owns the combined Hugo lifecycle (`./Cinter setup/build/stage/test/all web` as separate commands), consuming CinterForgeWebApp. Converter owns Conversion Queue and Asset Search; the current frontend producer is `./CC build web` from Converter. The standard `./Cinter` Converter lifecycle and automatic WebApp consumption are planned, not delivered: current tests explicitly exclude the Converter vendor artifact and sibling build. Plugins invokes only Converter `setup-databases`, `databases`, `test-databases`; it does not build the frontend or native engine. Restore integration and acceptance before exposing the workspace. Target loopback Converter service: 20340, shared RuntimeEnv, native job/progress/cancel/error plumbing. Voxel owns Assets Report, Blockify, Assets commands and Terrain Atelier. Reuse local pinned Babylon, not CDN copies. Converter must consume independently installed provider indexes rather than bundle a unified search DB. Legacy CreativeSuite output paths and native packaging still need migration. No installed app writes into developer Builds.
+
+### Prepared indexes, models and Installer Cards
+
+Plugins drives Converter's nine provider index producers (PD12M, Objaverse, Polyhaven, Openclipart, Heroicons, Lucide, Kenney, Incompetech, Mixamo) and their tests. Publish the prepared SQLite files independently, with verified version, size and hash records, subject to rights review. A single Installer Card identifies each provider and its prepared index; no second Card or embedded index. Mixamo indexes repository metadata only, with pinned asset references; never publish or bulk-acquire FBX/GLB assets for indexing. Selected source assets are acquired directly on demand. Cinter ships its existing Pleias Q4 brain for immediate offline use. Forge's AI Control Plugin manages catalog-driven creative models (Mitsua Diffusion One, Depth Anything V2, RealESRGAN, RemBG and future models) using shared install/uninstall/update/verify infrastructure and direct anonymous source acquisition. Do not distribute Forge weights through Cloudflare. No standalone Mitsua installer artwork required. Maintain local model acquisition acceptance; no interactive sign-in or fabricated products. Prepared-index publication is implemented in delivered Drops 81–82 but live acceptance and end-user installer dispatch remain open.
+
+CinterForge Converter is the Conversion Queue and Asset Search product, with a native command-line conversion backend. The existing checkout still contains Blockify implementation pending Voxel integration. The source repository also contains the authored CraftMaster Minecraft format handlers.
 
 ## Source ownership
 
 | Capability | Authoritative owner |
 |---|---|
 | Media Encoder, conversion jobs, local API, macOS WebKit host | CinterForgeConverter |
-| Blockify voxelization and preview | `web/ifplayer/blockify/` (JavaScript / Babylon.js) |
+| Blockify voxelization and preview | Voxel product; existing implementation in `web/ifplayer/blockify/` (JavaScript / Babylon.js) pending integration |
 | FFmpeg, ImageMagick, Assimp conversion | `src/Converter.cpp` invoking locally staged native tools |
 | CraftMaster Java world parsing, map rendering, Bedrock writing | `CraftMaster/` authored source; linking and runtime acceptance are independent |
 | Asset search interface and read-only search API | `web/DataSources/`, `ConverterAPI.py` |
-| Provider search-index generation and compact runtime catalog | **CinterForgeConverter Setup**; nine provider builders and unified SQLite FTS5 search |
+| Provider index production | Converter builders invoked by Plugins; nine independent prepared SQLite indexes |
 | Registry, model acquisition, Pack construction and publication | CinterForgePlugins; Converter supplies source catalog and Pack authoring drafts |
-| Creative Suite installation, app launch, branding integration and native lifecycle | **CinterForgeOS** — not Converter |
+| Commercial enablement, installation and application launch | Terminal/WebApp shared runtime; CFOS legacy scope separate |
 
 The earlier `csRuntime/server.py` combined unrelated concerns. It is **not** included in this repository. The recovered UI consists of `CreativeSuite/MediaEncoder/index.html` and `app.js`, `CreativeSuite/DataSources/index.html`, and `CreativeSuite/formats.html`; their APIs are now Converter-local. The legacy Creative Suite installer UI, install/remove/launch handlers and style generator belong with CinterForgeOS.
 
-## Local runtime
+## Existing local runtime (development only; target integration above)
 
 `ConverterLocalServer.py` runs on `127.0.0.1` only and serves the staged HTML/CSS/JavaScript plus the existing `ConverterAPI.py` WSGI conversion queue. The API invokes the `Converter` executable and writes jobs under the designated sibling `Builds` directory; it has no OS installer, model acquisition, or arbitrary shell endpoint. Host checks reject requests using foreign DNS names and write requests from cross-origin pages.
 
@@ -50,7 +60,7 @@ Asset Search carries a chosen 3D result's provider/ID/license/creator/source URL
 
 The draft ZIP contains `pack.json`, `Blockify/base.blockify.json`, `Source/provenance.json`, `source-manifest.json` with integrity hashes, and an optional `Preview/preview.png`. The source draft is stored under `Builds/Intermediates/Packs/ConverterImports`. Its `cards` list is empty and `publishable` is false until **Plugins** builds, stages, and tests the corresponding real cards/Pack. This is not a Collection-installable Pack or a mechanism to evade rights review.
 
-## Canonical Assets gallery
+## Existing Assets gallery implementation — Voxel product ownership
 
 The complete IF/Converter editable asset library is `../Builds/Assets/`. The
 shared spreadsheet and Pack artwork are `../Builds/Assets/ContentPacks/`.
@@ -109,7 +119,7 @@ source spreadsheet or models. The legacy IF `MCAddons` gallery and finished
 `.mcaddon` assembly are separate compatibility paths, not delegated to a
 sibling repository's source tree.
 
-## Beta 1 macOS search database and release size
+## Legacy native search packaging — outstanding migration
 
 Converter Setup builds a complete nine-provider SQLite FTS5 catalog from prepared
 indexes under `Builds/Databases`. Its **separate compressed search ZIP** may be
@@ -142,7 +152,7 @@ no direct sibling-repository imports or shell calls. Rights review, final
 Pack construction, Stage, Test, and Collection installation remain Plugins
 responsibilities. These authoring ZIPs are explicitly non-publishable.
 
-## Build and release lifecycle
+## Existing CC build and release lifecycle (not yet standardized)
 
 `./CC setup mac`, `./CC build mac`, `./CC stage mac`, and `./CC test mac` provide the native lifecycle. `./CC all mac` runs the phases in sequence. Build products are staged under `Builds/CreativeSuite` and `Builds/Intermediates`, not the repository. The macOS desktop host uses WebKit and opens a loopback local server. Stage assembles the same macOS `.app` layout expected by Test; read-only search data ships with the app, while jobs and drafts use the Debug Builds root or OS-designated `CINTER_STEAMAPPS_ROOT` installed runtime storage.
 

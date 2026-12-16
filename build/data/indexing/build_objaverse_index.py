@@ -13,26 +13,12 @@ if str(SERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVER_ROOT))
 from cf.io.CinterIO import cinterforgeDatabasesRootPath
 
-import objaverse
 
 BASE_DIR = Path(__file__).resolve().parent
 
 
-def find_cinterforge_root():
-    for candidate in Path(__file__).resolve().parents:
-        if candidate.name.lower() == "cinterforge":
-            return candidate
-
-    raise RuntimeError(
-        "Could not find the CinterForge repository root from this script path."
-    )
-
-
-CINTERFORGE_ROOT = find_cinterforge_root()
-
-OUTPUT_DIR = cinterforgeDatabasesRootPath(CINTERFORGE_ROOT) / "ObjaverseSearch"
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
+# The owner moved from the monolithic checkout to CinterForgeConverter.
+OUTPUT_DIR = cinterforgeDatabasesRootPath(CINTERFORGE_SOURCE_ROOT) / "ObjaverseSearch"
 DB_PATH = OUTPUT_DIR / "objaverse_index.db"
 
 print(f"Objaverse output directory: {OUTPUT_DIR}")
@@ -100,7 +86,7 @@ def current_index_ready(path):
     if not path.is_file() or path.stat().st_size < 4096:
         return False, 0
     try:
-        con = sqlite3.connect(path)
+        con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
         tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
         if "assets" not in tables or "assets_fts" not in tables:
             con.close()
@@ -110,17 +96,6 @@ def current_index_ready(path):
         if count < MIN_EXPECTED_OBJECTS or commercial <= 0:
             con.close()
             return False, count
-        # Older indexes predate the meta table. Stamp them in place rather than
-        # throwing away a multi-gigabyte valid FTS database and rebuilding it.
-        con.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        values = {
-            "schema": INDEX_SCHEMA,
-            "complete": "1",
-            "row_count": str(count),
-            "commercial_row_count": str(commercial),
-        }
-        con.executemany("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", values.items())
-        con.commit()
         con.close()
         return True, count
     except Exception:
@@ -128,9 +103,17 @@ def current_index_ready(path):
 
 
 def main():
+    global DB_PATH
     parser = argparse.ArgumentParser()
     parser.add_argument("--force", action="store_true", help="Rebuild even when the existing index validates.")
+    parser.add_argument("--output", type=Path, default=DB_PATH)
+    parser.add_argument("--check-ready", action="store_true")
     args = parser.parse_args()
+    DB_PATH = args.output.resolve()
+    if args.check_ready:
+        ready, count = current_index_ready(DB_PATH)
+        return 0 if ready else 1
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     ready, count = current_index_ready(DB_PATH)
     if ready and not args.force:
@@ -139,6 +122,7 @@ def main():
 
     print("Loading Objaverse annotations...")
     print("On the first run, Objaverse will download the metadata cache locally.")
+    import objaverse
     annotations = objaverse.load_annotations()
     print(f"Loaded {len(annotations):,} annotations.")
 
@@ -281,5 +265,5 @@ def main():
     print("Index is ready for IFPlayer F4 Objaverse search.")
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
 

@@ -1,0 +1,6 @@
+baseURL = 'http://localhost:1399/'
+title = 'Terrain Atelier'
+disableKinds = ['taxonomy', 'term', 'RSS', 'sitemap']
+
+[markup.goldmark.renderer]
+  unsafe = true

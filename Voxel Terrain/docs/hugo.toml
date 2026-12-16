@@ -1,0 +1,9 @@
+baseURL = 'http://localhost:1318/'
+title = 'Terrain Atelier — Project Guide'
+disableKinds = ['taxonomy', 'term', 'RSS', 'sitemap']
+
+[markup.goldmark.renderer]
+  unsafe = true
+
+[params]
+  description = 'Product, architecture, format research, and implementation plan for Terrain Atelier.'

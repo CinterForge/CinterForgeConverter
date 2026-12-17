@@ -759,6 +759,24 @@ class ConverterTests(unittest.TestCase):
         self.assertEqual(caps['platform'], 'linux')
         self.assertTrue(caps['formats'])
 
+    def test_assimp_export_info_reads_extensions_not_exporter_ids(self):
+        from api import suite_formats as formats
+
+        replies = {
+            'listext': '*.dae;*.obj;*.fbx',
+            'listexport': 'collada\nobjnomtl\nplyb\n',
+            'collada': 'collada\ndae\nCOLLADA - Digital Asset Exchange Schema\n',
+            'objnomtl': 'fileExtension: obj\ndescription: Wavefront OBJ',
+            'plyb': 'plyb\nStanford Polygon Library (binary)\nply\n',
+        }
+        with patch.object(formats, '_execute', side_effect=lambda command: replies[command[-1]]):
+            rows, error = formats._assimp('/installed/assimp')
+        self.assertIsNone(error)
+        self.assertEqual({row['name'] for row in rows if row['write']}, {'DAE', 'OBJ', 'PLY'})
+        self.assertEqual({row['name'] for row in rows if row['read']}, {'DAE', 'OBJ', 'FBX'})
+        with self.assertRaisesRegex(RuntimeError, 'actual stdout.*unrecognized response'):
+            formats._assimp_export_info('collada', 'unrecognized response')
+
     def test_caps_capture_native_engines_and_combine_three_platforms(self):
         from api import suite_formats as formats
         receipts = {}

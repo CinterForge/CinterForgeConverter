@@ -88,14 +88,14 @@ def _assimp_export_formats(output: str) -> dict[str, str]:
         line = raw_line.strip()
         if not line:
             continue
-        field = re.match(r"^(?:\d+\s*[:.)-]\s*)?(id|exporter id|extension|file extension|ext|description)\s*:\s*(.+)$", line, re.I)
+        field = re.match(r"^(?:\d+\s*[:.)-]\s*)?(id|exporter id|extension|file[ _-]?extension|ext|description)\s*[:=]\s*(.+)$", line, re.I)
         if field:
             name, value = field.groups()
             name = name.lower()
             if name in {"id", "exporter id"}:
                 commit()
                 exporter_id, extension, description = value.strip(), "", ""
-            elif name in {"extension", "file extension", "ext"}:
+            elif name != "description":
                 extension = value.strip().split()[0]
             else:
                 description = value.strip()
@@ -109,6 +109,32 @@ def _assimp_export_formats(output: str) -> dict[str, str]:
             exporter_id = extension = description = ""
     commit()
     return exporters
+
+
+def _assimp_export_info(exporter_id: str, output: str) -> dict[str, str]:
+    """Read an individual exporter record, including unlabelled CLI records.
+
+    Assimp exporter IDs and filename extensions are different fields. For
+    example, collada is an ID, not the extension. Never substitute the ID or
+    a reference format when the executable's response cannot be interpreted.
+    """
+    keyed = _assimp_export_formats(f"id: {exporter_id}\n{output}")
+    if keyed:
+        return keyed
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if len(lines) == 3 and lines[0] == exporter_id:
+        # Assimp CLI also emits plain ID, extension and description lines.
+        extension = lines[1].lstrip(".*")
+        if re.fullmatch(r"[A-Za-z0-9_+.-]+", extension):
+            return {extension.upper(): f"{lines[2]} ({exporter_id})"}
+        # Accept the description-before-extension ordering only if unambiguous.
+        extension = lines[2].lstrip(".*")
+        if re.fullmatch(r"[A-Za-z0-9_+.-]+", extension):
+            return {extension.upper(): f"{lines[1]} ({exporter_id})"}
+    raise RuntimeError(
+        f"Assimp exportinfo returned no extension for {exporter_id}; "
+        f"actual stdout: {output[:1200]!r}"
+    )
 
 
 # CraftMaster3D::RegisterFormats() import-dialog entries. This is a reference
@@ -174,10 +200,7 @@ def _assimp(binary=None):
            if re.fullmatch(r"[A-Za-z0-9_+.-]+", line.strip())]
     for exporter_id in ids:
         details = _execute([binary, "exportinfo", exporter_id])
-        entry = _assimp_export_formats(f"id: {exporter_id}\n{details}")
-        if not entry:
-            raise RuntimeError(f"Assimp exportinfo returned no extension for {exporter_id}")
-        exports.update(entry)
+        exports.update(_assimp_export_info(exporter_id, details))
     if not imports:
         raise RuntimeError("Assimp listext returned no import extensions")
     if not exports:

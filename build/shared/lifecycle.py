@@ -137,7 +137,7 @@ def build(repo: Path, builds: Path, platform: str, args) -> None:
     if vendor is None and not args.allow_partial:
         raise RuntimeError('Pinned Babylon browser dependencies not installed; run ./CC setup web')
     if platform == 'web':
-        build_web(repo, builds, browser=vendor, require_all_platforms=not args.allow_partial)
+        build_web(repo, builds, browser=vendor, archive=not args.local_dev)
         return
     if not _host(platform) and not args.toolchain:
         raise RuntimeError(f'Cannot compile {platform} from this host without a configured cross-toolchain')
@@ -188,7 +188,7 @@ def build(repo: Path, builds: Path, platform: str, args) -> None:
     cache_reference(builds, platform, allow_partial=args.allow_partial)
     # Each native build can finish independently; only the public web build
     # requires the complete three-platform inventory.
-    build_web(repo, builds, browser=vendor, require_all_platforms=False)
+    build_web(repo, builds, browser=vendor, archive=not args.local_dev)
     complete = all(smoke['engines'].get(engine) for engine in ('FFmpeg','Assimp','ImageMagick'))
     receipt = {'key':'cfconverter','platform':platform,'version':'2026','sha256':_digest(executable),
                'release_ready': complete,
@@ -275,6 +275,7 @@ def main(argv=None) -> int:
                      help='Upper bound for the separate search ZIP; default 2048 MiB (complete Beta 1 catalog)')
     cli.add_argument('--prepared-only',action='store_true',help='Use existing source indexes only; never acquire')
     cli.add_argument('--acquire-providers',action='store_true',help='Explicitly allow Converter Setup to build missing provider indexes (may download large data)')
+    cli.add_argument('--local-dev', action='store_true', help='Build local outputs without Web distribution ZIP')
     cli.add_argument('--allow-partial',action='store_true',help='Developer-only: allow unavailable optional engines')
     cli.add_argument('--toolchain',type=Path,help='CMake cross-toolchain path within Builds')
     args=cli.parse_args(argv)

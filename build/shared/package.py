@@ -68,7 +68,7 @@ def _zip_tree(source: Path, output: Path) -> None:
         pending.unlink(missing_ok=True)
 
 
-def build_web(repo: Path, builds: Path, *, browser: Path | None = None) -> Path:
+def build_web(repo: Path, builds: Path, *, browser: Path | None = None, archive: bool = True) -> Path:
     """Stage the restored MediaEncoder, Blockify and asset-search UI with its local API.
 
     Installer UI and installers remain owned by CinterForgeOS, not this package.
@@ -122,7 +122,8 @@ def build_web(repo: Path, builds: Path, *, browser: Path | None = None) -> Path:
             if previous.exists() and not dest.exists(): previous.rename(dest)
             raise
         if previous.exists(): shutil.rmtree(previous)
-    _zip_tree(dest, builds / f'CreativeSuite/Zipped/CinterForgeConverter-Web-{VERSION}.zip')
+    if archive:
+        _zip_tree(dest, builds / f'CreativeSuite/Zipped/CinterForgeConverter-Web-{VERSION}.zip')
     print(f'[cfconverter] BUILT restored Converter UI + local API: {dest}', flush=True)
     return dest
 

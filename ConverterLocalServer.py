@@ -12,6 +12,9 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
 import os
+import secrets
+import sys
+import threading
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit, unquote
 from wsgiref.util import setup_testing_defaults
@@ -34,7 +37,10 @@ class Handler(SimpleHTTPRequestHandler):
 
     def _host_ok(self) -> bool:
         host = self.headers.get('Host', '').lower()
-        return host in (f'127.0.0.1:{self.server.server_port}', f'localhost:{self.server.server_port}')
+        if host not in (f'127.0.0.1:{self.server.server_port}', f'localhost:{self.server.server_port}'):
+            return False
+        grant = getattr(self.server, 'owner_grant', '')
+        return not grant or secrets.compare_digest(self.headers.get('X-Cinter-Converter-Owner', ''), grant)
 
     def _api(self, method: str):
         if not self._host_ok():
@@ -186,8 +192,18 @@ def main()->int:
     parser.add_argument('--builds',required=True,type=Path)
     parser.add_argument('--cli',type=Path)
     parser.add_argument('--port',type=int,default=0)
+    parser.add_argument('--owner-stdin', action='store_true', help='Private application-owned session')
     args=parser.parse_args()
+    grant = sys.stdin.readline().strip() if args.owner_stdin else ''
+    if args.owner_stdin and len(grant) < 32:
+        raise RuntimeError('Missing Converter owner grant')
     with serve(args.frontend,args.builds,args.port,args.cli) as server:
+        server.owner_grant = grant
+        if args.owner_stdin:
+            def watch_owner():
+                sys.stdin.read()
+                server.shutdown()
+            threading.Thread(target=watch_owner, daemon=True, name='converter-owner-pipe').start()
         print(json.dumps({'converter_url':f'http://127.0.0.1:{server.server_port}/',
                           'port':server.server_port,'frontend':str(server.frontend)}),flush=True)
         try:server.serve_forever()

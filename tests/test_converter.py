@@ -948,6 +948,30 @@ class ConverterTests(unittest.TestCase):
             with urllib.request.urlopen(url + path) as response:
                 self.assertEqual(response.status,200)
                 self.assertIn(marker,response.read())
+        asset = self.builds / 'Assets' / 'RangeFixture.png'
+        asset.parent.mkdir(parents=True, exist_ok=True)
+        asset.write_bytes(b'0123456789')
+        for path, payload in (('/index.html', (HERE / 'web/index.html').read_bytes()),
+                              ('/assets/RangeFixture.png', asset.read_bytes())):
+            for value, expected, content_range in (('bytes=0-3', payload[:4], f'bytes 0-3/{len(payload)}'),
+                                                   ('bytes=-3', payload[-3:], f'bytes {len(payload)-3}-{len(payload)-1}/{len(payload)}')):
+                request = urllib.request.Request(url + path, headers={'Range': value})
+                with urllib.request.urlopen(request) as response:
+                    self.assertEqual(response.status, 206)
+                    self.assertEqual(response.headers['Content-Range'], content_range)
+                    self.assertEqual(response.headers['Accept-Ranges'], 'bytes')
+                    self.assertEqual(response.read(), expected)
+            request = urllib.request.Request(url + path, method='HEAD', headers={'Range': 'bytes=0-3'})
+            with urllib.request.urlopen(request) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(int(response.headers['Content-Length']), len(payload))
+                self.assertEqual(response.read(), b'')
+            request = urllib.request.Request(url + path, headers={'Range': f'bytes={len(payload)}-'})
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(request)
+            self.assertEqual(caught.exception.code, 416)
+            self.assertEqual(caught.exception.headers['Content-Range'], f'bytes */{len(payload)}')
+            caught.exception.close()
         with urllib.request.urlopen(url + '/creative-suite/media-encoder/api/search?q=blue&source=pd12m') as response:
             self.assertEqual(response.status,200)
             self.assertEqual(json.loads(response.read())['sources'][0]['results'][0]['id'],'pd-one')

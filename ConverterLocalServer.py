@@ -12,6 +12,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
 import os
+import re
 import secrets
 import sys
 import threading
@@ -85,6 +86,59 @@ class Handler(SimpleHTTPRequestHandler):
         except (ValueError, RuntimeError, OSError) as error:
             self.send_error(503,str(error)[:200])
 
+    def _file_response(self, target, mime, method):
+        with target.open('rb') as stream:
+            size = os.fstat(stream.fileno()).st_size
+            start, end, status = 0, size - 1, 200
+            value = self.headers.get('Range') if method == 'GET' and not self.headers.get('If-Range') else None
+            if value is not None:
+                match = re.fullmatch(r'bytes=([0-9]*)-([0-9]*)', value)
+                start = size
+                if match and any(match.groups()):
+                    first, last = match.groups()
+                    try:
+                        start = int(first) if first else max(0, size - int(last))
+                        end = min(size - 1, int(last)) if first and last else size - 1
+                    except ValueError:
+                        start = size
+                status = 416 if start >= size or end < start else 206
+            count = 0 if status == 416 else end - start + 1
+            self.send_response(status)
+            self.send_header('Content-Type', mime)
+            self.send_header('Accept-Ranges', 'bytes')
+            self.send_header('Content-Length', str(count))
+            if status == 206:
+                self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+            elif status == 416:
+                self.send_header('Content-Range', f'bytes */{size}')
+            self.end_headers()
+            if method == 'GET' and count:
+                stream.seek(start)
+                while count:
+                    data = stream.read(min(1024 * 1024, count))
+                    if not data:
+                        raise OSError('Asset truncated during range response')
+                    self.wfile.write(data)
+                    count -= len(data)
+
+    def _frontend_file(self, method):
+        root = self.server.frontend.resolve()
+        raw = Path(self.translate_path(self.path))
+        if raw.is_dir():
+            if not urlsplit(self.path).path.endswith('/'):
+                # Preserve the existing directory redirect, but never list files.
+                return super().do_HEAD() if method == 'HEAD' else super().do_GET()
+            raw = raw / 'index.html'
+        try:
+            target = raw.resolve(strict=True)
+            if not target.is_relative_to(root) or not target.is_file() or any(
+                    p.is_symlink() for p in [raw, *raw.parents] if p != root):
+                raise ValueError('Invalid frontend path')
+        except (OSError, ValueError):
+            self.send_error(404, 'Frontend file not found')
+            return
+        self._file_response(target, self.guess_type(str(target)), method)
+
     def _asset_file(self, method: str):
         """Serve shared authored previews only on the Converter loopback host.
 
@@ -109,14 +163,7 @@ class Handler(SimpleHTTPRequestHandler):
         mime = mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
         if target.suffix.lower() == '.gltf': mime = 'model/gltf+json'
         if target.suffix.lower() == '.glb': mime = 'model/gltf-binary'
-        self.send_response(200)
-        self.send_header('Content-Type', mime)
-        self.send_header('Content-Length', str(size))
-        self.end_headers()
-        if method == 'GET':
-            with target.open('rb') as file:
-                while data := file.read(1024 * 1024):
-                    self.wfile.write(data)
+        self._file_response(target, mime, method)
 
     def _gallery(self, method: str):
         """Refresh the gallery from current manifests when opened from Converter."""
@@ -145,7 +192,7 @@ class Handler(SimpleHTTPRequestHandler):
         resolved=(self.server.frontend/urlsplit(self.path).path.lstrip('/')).resolve()
         if not resolved.is_relative_to(self.server.frontend) or resolved.is_symlink():
             self.send_error(403, 'Invalid frontend path');return
-        return super().do_GET()
+        return self._frontend_file('GET')
 
     def do_HEAD(self):
         path = urlsplit(self.path).path
@@ -157,7 +204,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._api('HEAD')
         if not self._host_ok():
             self.send_error(403, 'Loopback Host required');return
-        return super().do_HEAD()
+        if path == '/': self.path = '/index.html'
+        return self._frontend_file('HEAD')
 
     def do_POST(self):
         if not urlsplit(self.path).path.startswith('/creative-suite/media-encoder/api'):

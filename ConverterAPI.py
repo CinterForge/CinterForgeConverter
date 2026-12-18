@@ -468,6 +468,26 @@ def _cli() -> Path | None:
 
 
 
+def _assimp_inventory(cli: Path) -> tuple[list, str | None]:
+    # Match Converter.cpp find_engine: explicit override, packaged executable,
+    # then host PATH. An invalid explicit override never falls back.
+    name = 'assimp.exe' if os.name == 'nt' else 'assimp'
+    explicit = os.environ.get('CFCONVERTER_ASSIMP', '').strip()
+    candidates = [Path(explicit)] if explicit else [cli.parent / 'Engines' / name, cli.parent / name]
+    if not explicit:
+        located = shutil.which(name)
+        if located:
+            candidates.append(Path(located))
+    binary = next((p for p in candidates if p.is_file() and os.access(p, os.X_OK)), None)
+    if binary is None:
+        return [], 'Assimp executable not installed or executable'
+    from api.suite_formats import _assimp
+    try:
+        return _assimp(str(binary))
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        return [], f'Assimp format query failed: {error}'
+
+
 def _installed_engines() -> dict:
     cli = _cli()
     if not cli:
@@ -764,7 +784,14 @@ def application(environ, start_response):
             if result.returncode:
                 return _reply(start_response, 502, {'error': 'Converter format inventory failed'})
             payload = json.loads(result.stdout[:4 * 1024 * 1024])
-            return _reply(start_response, 200, payload)
+            rows, error = _assimp_inventory(cli)
+            payload['formats'] = [row for row in payload['formats'] if row['engine'] != 'Assimp'] + rows
+            payload['counts']['Assimp'] = len(rows)
+            if error:
+                payload['errors']['Assimp'] = error
+            else:
+                payload['errors'].pop('Assimp', None)
+            return _reply(start_response, 200, payload, method=method)
         if method == 'POST' and sub == '/upload':
             filename, data, settings = _form_file(environ)
             storage.mkdir(parents=True, exist_ok=True)

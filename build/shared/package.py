@@ -97,6 +97,7 @@ def build_web(repo: Path, builds: Path, *, browser: Path | None = None, archive:
         (candidate / 'api').mkdir(exist_ok=True)
         shutil.copy2(repo / 'api/__init__.py', candidate / 'api/__init__.py')
         shutil.copy2(repo / 'api/asset_gallery.py', candidate / 'api/asset_gallery.py')
+        shutil.copy2(repo / 'api/suite_formats.py', candidate / 'api/suite_formats.py')
         (candidate / 'build').mkdir(exist_ok=True)
         shutil.copy2(repo / 'build/browser-dependencies.json', candidate / 'build/browser-dependencies.json')
         if browser is not None:
@@ -211,6 +212,7 @@ def package_platform(repo: Path, builds: Path, platform: str, *, profile: str = 
         (candidate / 'api').mkdir(exist_ok=True)
         shutil.copy2(repo / 'api/__init__.py', candidate / 'api/__init__.py')
         shutil.copy2(repo / 'api/asset_gallery.py', candidate / 'api/asset_gallery.py')
+        shutil.copy2(repo / 'api/suite_formats.py', candidate / 'api/suite_formats.py')
         (candidate / 'build').mkdir(exist_ok=True)
         shutil.copy2(repo / 'build/browser-dependencies.json', candidate / 'build/browser-dependencies.json')
         shutil.copytree(sdk / 'Engines', candidate / 'Engines')

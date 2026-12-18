@@ -93,9 +93,15 @@ def _existing_mac_engine(names: tuple[str, ...]) -> Path | None:
             candidates.extend(Path(prefix) / 'opt/imagemagick-full/bin' / name
                               for name in names)
 
+    if 'assimp' in names:
+        for prefix in ('/opt/homebrew', '/usr/local'):
+            candidates.extend(Path(prefix) / 'opt/assimp/bin' / name for name in names)
+
     brew = _homebrew_executable()
-    if brew and is_imagemagick:
-        for formula in ('imagemagick-full', 'imagemagick'):
+    formulae = (('imagemagick-full', 'imagemagick') if is_imagemagick
+                else ('assimp',) if 'assimp' in names else ())
+    if brew:
+        for formula in formulae:
             try:
                 result = subprocess.run(
                     [brew, '--prefix', '--installed', formula], text=True,
@@ -125,7 +131,7 @@ def _homebrew_executable() -> str | None:
                  if path.is_file() and os.access(path, os.X_OK)), None)
 
 
-def _provision_mac_imagemagick() -> Path | None:
+def _provision_mac_sdk(label: str, formula: str, names: tuple[str, ...]) -> Path | None:
     """Install the *developer SDK* only; never mark Homebrew files portable.
 
     Releases must independently stage and verify all dependent dylibs, modules,
@@ -135,11 +141,11 @@ def _provision_mac_imagemagick() -> Path | None:
         return None
     brew = _homebrew_executable()
     if not brew:
-        raise RuntimeError('ImageMagick is missing and Homebrew was not found. '
+        raise RuntimeError(f'{label} is missing and Homebrew was not found. '
                            'Install Homebrew or provide a SHA-256 pinned macOS engine archive.')
-    print('[CC setup] ImageMagick missing; installing the full macOS developer SDK '
+    print(f'[CC setup] {label} missing; installing the macOS developer SDK '
           '(Homebrew output follows; automatic updates disabled)', flush=True)
-    command = [brew, 'install', '--no-ask', 'imagemagick-full']
+    command = [brew, 'install', '--no-ask', formula]
     # Setup runs unattended as part of `CC all mac`. It must not stop at
     # Homebrew's interactive confirmation or update the entire tap first.
     # The explicit --no-ask flag handles recent Homebrew confirmation prompts.
@@ -165,13 +171,13 @@ def _provision_mac_imagemagick() -> Path | None:
                 recent_output.append(line.rstrip())
             exit_code = process.wait()
     except OSError as exc:
-        raise RuntimeError(f'Unable to launch Homebrew for ImageMagick: {exc}') from exc
+        raise RuntimeError(f'Unable to launch Homebrew for {label}: {exc}') from exc
     if exit_code:
         output = '\n'.join(recent_output)
         if ('command line tools' in output.lower()
                 and ('outdated' in output.lower() or 'too old' in output.lower())):
             raise RuntimeError(
-                'ImageMagick developer Setup is blocked: the macOS Xcode Command '
+                f'{label} developer Setup is blocked: the macOS Xcode Command '
                 'Line Tools are outdated. Update them in System Settings > '
                 'General > Software Update, or install the appropriate Command '
                 'Line Tools from https://developer.apple.com/download/all/; '
@@ -179,15 +185,25 @@ def _provision_mac_imagemagick() -> Path | None:
                 'be reused; this does not require rebuilding its 13 million rows.'
             )
         raise RuntimeError(
-            f'ImageMagick Homebrew installation failed (exit {exit_code}): '
+            f'{label} Homebrew installation failed (exit {exit_code}): '
             f'{" ".join(command)}. Last output:\n' + '\n'.join(list(recent_output)[-12:])
         )
-    installed = _existing_mac_engine(('magick', 'convert'))
+    installed = _existing_mac_engine(names)
     if installed is None:
-        raise RuntimeError('Homebrew installed imagemagick-full, but no executable magick was '
-                           'found in its keg. Check `brew --prefix --installed imagemagick-full`.')
-    print(f'[CC setup] ImageMagick developer SDK available: {installed}', flush=True)
+        raise RuntimeError(f'Homebrew installed {formula}, but no executable {names[0]} was '
+                           f'found in its keg. Check `brew --prefix --installed {formula}`.')
+    print(f'[CC setup] {label} developer SDK available: {installed}', flush=True)
     return installed
+
+
+def _provision_mac_imagemagick() -> Path | None:
+    return _provision_mac_sdk('ImageMagick', 'imagemagick-full', ('magick', 'convert'))
+
+
+def _provision_mac_assimp() -> Path | None:
+    # The managed Conda package has the C API but no CLI on macOS ARM64.
+    # Use a genuine separately installed developer CLI, not a copied dylib.
+    return _provision_mac_sdk('Assimp CLI', 'assimp', ('assimp',))
 
 
 def _download_pinned_archive(url: str, target: Path, engine: str) -> None:
@@ -275,6 +291,8 @@ def install(repo: Path, builds: Path, platform: str, *, manifest: Path | None = 
             # Setup must provision a usable Mac development engine. Stage still
             # refuses to call a Homebrew binary a self-contained release.
             candidate = _provision_mac_imagemagick()
+        if candidate is None and platform == 'mac' and engine == 'assimp' and strict:
+            candidate = _provision_mac_assimp()
         if candidate is None:
             missing.append(engine)
         else:

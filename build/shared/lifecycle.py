@@ -22,7 +22,6 @@ import struct
 _REPO = Path(__file__).resolve().parents[2]
 if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
-from build.shared.engines import install
 from build.shared.providers import ensure
 from build.shared.package import build_web, build_search, _search_ready, SEARCH_OUTPUT
 
@@ -99,6 +98,18 @@ def _smoke(binary: Path, *, require_engines: bool = False, builds: Path | None =
 
 
 
+def install(repo: Path, builds: Path, platform: str, **kwargs) -> dict:
+    # Build recipes are source, not a cached installed Python module. A stale
+    # timestamp-matched .pyc must not silently select an older SDK installer.
+    source = repo / 'build/shared/engines.py'
+    code = source.read_bytes()
+    print(f'[CC setup] Engine installer: {source} sha256={hashlib.sha256(code).hexdigest()}', flush=True)
+    namespace = {'__name__': 'build.shared.engines', '__file__': str(source),
+                 '__package__': 'build.shared'}
+    exec(compile(code, str(source), 'exec'), namespace)
+    return namespace['install'](repo, builds, platform, **kwargs)
+
+
 def setup(repo: Path, builds: Path, platform: str, args) -> None:
     from build.shared.browser import ensure_browser
     # Browser assets are pinned shared dependencies, never copied from an unrelated repo.
@@ -110,6 +121,10 @@ def setup(repo: Path, builds: Path, platform: str, args) -> None:
             print('[CC setup] Browser dependency unavailable; partial developer build only', flush=True)
     if platform == 'web':
         return
+    # Fail before indexing or hashing a multi-gigabyte database when a native
+    # engine is missing. A failed dependency check never invalidates the DB.
+    state = install(repo, builds, platform, manifest=args.dependencies, strict=not args.allow_partial)
+    print(f'[CC setup] Engine preflight: {state["engines"].keys()} missing={state["missing"]}', flush=True)
     # Converter Setup owns provider index construction and its compact runtime DB.
     # An ordinary Setup reuses prepared catalogs; acquisition requires opt-in.
     try:
@@ -126,8 +141,6 @@ def setup(repo: Path, builds: Path, platform: str, args) -> None:
         if not args.allow_partial:
             raise
         print(f'[CC setup] Search indexes unavailable: {error}; partial developer build', flush=True)
-    state = install(repo, builds, platform, manifest=args.dependencies, strict=not args.allow_partial)
-    print(f'[CC setup] Engine preflight: {state["engines"].keys()} missing={state["missing"]}', flush=True)
 
 
 def build(repo: Path, builds: Path, platform: str, args) -> None:

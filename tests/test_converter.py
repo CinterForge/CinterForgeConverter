@@ -107,6 +107,32 @@ class ConverterTests(unittest.TestCase):
         self.assertEqual(checks, [(HERE, self.builds, False)])
         search.assert_called_once_with(self.builds, target_mib=2048)
 
+    def test_engine_installer_uses_current_source_not_cached_bytecode(self):
+        import py_compile
+        from build.shared import lifecycle
+        source = self.root / 'build/shared/engines.py'
+        source.parent.mkdir(parents=True)
+        source.write_text('def install(*args, **kwargs): return "old"\n')
+        py_compile.compile(str(source), doraise=True)
+        original = source.stat()
+        source.write_text('def install(*args, **kwargs): return "new"\n')
+        os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertEqual(lifecycle.install(self.root, self.builds, 'mac'), 'new')
+
+    def test_engine_failure_precedes_catalog_processing(self):
+        from types import SimpleNamespace
+        from build.shared import lifecycle
+        args = SimpleNamespace(offline_browser=True, allow_partial=False,
+                               prepared_only=False, acquire_providers=False,
+                               target_mib=2048, dependencies=None)
+        with patch.object(lifecycle, 'install', side_effect=RuntimeError('Assimp missing')), \
+             patch.object(lifecycle, 'ensure') as ensure, \
+             patch.object(lifecycle, 'build_search') as search:
+            with self.assertRaisesRegex(RuntimeError, 'Assimp missing'):
+                lifecycle.setup(HERE, self.builds, 'mac', args)
+        ensure.assert_not_called()
+        search.assert_not_called()
+
     def test_provider_acquisition_is_explicitly_opted_in(self):
         """The acquisition keyword is used only for --acquire-providers."""
         from types import SimpleNamespace
@@ -498,6 +524,56 @@ class ConverterTests(unittest.TestCase):
         self.assertEqual(result['missing'], [])
         self.assertEqual(Path(result['engines']['magick']['path']), bin_folder / 'magick')
         self.assertFalse(result['engines']['magick']['packaged'])
+
+    def test_mac_setup_provisions_missing_assimp_cli_once_and_reuses_keg(self):
+        from build.shared import engines
+        bin_folder = self.root / 'sdk/bin'
+        bin_folder.mkdir(parents=True)
+        for name in ('ffmpeg', 'ffprobe', 'magick'):
+            (bin_folder / name).write_text('#!/bin/sh\nexit 0\n')
+            (bin_folder / name).chmod(0o755)
+        keg = self.root / 'brew/Cellar/assimp/6/bin/assimp'
+        def lookup(names):
+            return keg if 'assimp' in names and keg.is_file() else None
+        def which(name):
+            return str(bin_folder / name) if (bin_folder / name).is_file() else None
+        class InstalledBrew:
+            stdout = iter(['==> Installing assimp\n'])
+            def __init__(self, command, **kwargs):
+                self_test.assertEqual(command, ['/opt/homebrew/bin/brew', 'install', '--no-ask', 'assimp'])
+                self_test.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
+                self_test.assertEqual(kwargs['env']['HOMEBREW_NO_AUTO_UPDATE'], '1')
+                keg.parent.mkdir(parents=True)
+                keg.write_text('#!/bin/sh\nexit 0\n')
+                keg.chmod(0o755)
+            def __enter__(self): return self
+            def __exit__(self, *_): pass
+            def wait(self): return 0
+        self_test = self
+        with patch.object(engines.sys, 'platform', 'darwin'), \
+             patch.object(engines, '_existing_mac_engine', side_effect=lookup), \
+             patch.object(engines, '_homebrew_executable', return_value='/opt/homebrew/bin/brew'), \
+             patch.object(engines.subprocess, 'Popen', side_effect=InstalledBrew) as provision, \
+             patch.object(engines.shutil, 'which', side_effect=which):
+            first = engines.install(HERE, self.builds, 'mac', strict=True)
+            second = engines.install(HERE, self.builds, 'mac', strict=True)
+        provision.assert_called_once()
+        self.assertEqual(first, second)
+        self.assertEqual(first['missing'], [])
+        self.assertEqual(first['engines']['assimp']['path'], str(keg))
+        self.assertFalse(first['engines']['assimp']['packaged'])
+
+    def test_mac_assimp_keg_detected_without_shell_path(self):
+        from build.shared import engines
+        keg = self.root / 'brew/Cellar/assimp/6/bin/assimp'
+        keg.parent.mkdir(parents=True)
+        keg.write_text('#!/bin/sh\nexit 0\n')
+        keg.chmod(0o755)
+        with patch.object(engines.sys, 'platform', 'darwin'), \
+             patch.object(engines, '_homebrew_executable', return_value='/opt/homebrew/bin/brew'), \
+             patch.object(engines.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, str(keg.parent.parent)+'\n', '')) as query:
+            self.assertEqual(engines._existing_mac_engine(('assimp',)), keg)
+        self.assertEqual(query.call_args.args[0], ['/opt/homebrew/bin/brew', '--prefix', '--installed', 'assimp'])
 
     def test_mac_imagemagick_outdated_clt_reports_actionable_error(self):
         """Do not collapse Homebrew's known CLT failure into a generic exit 1."""

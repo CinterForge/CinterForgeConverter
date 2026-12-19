@@ -746,8 +746,12 @@ class ConverterTests(unittest.TestCase):
         import ConverterAPI as canonical
         self.assertIs(compatibility._search_results,canonical._search_results)
         self.assertIn('Export Pack authoring draft',(HERE/'web/Blockify/index.html').read_text())
-        self.assertIn('Open in Blockify',(HERE/'web/MediaEncoder/app.js').read_text())
-        self.assertIn('Use in Blockify',(HERE/'web/DataSources/index.html').read_text())
+        for file in ('web/MediaEncoder/app.js', 'web/DataSources/index.html'):
+            source = (HERE/file).read_text()
+            self.assertIn('/assets-library/asset?candidate=1', source)
+            self.assertIn('CINTERFORGE_DESKTOP_HOST', source)
+            self.assertNotIn('Open in Blockify', source)
+            self.assertNotIn('Use in Blockify', source)
 
     def test_single_compact_index_all_providers_search_and_local_svg(self):
         source = self.prepare_search_indexes()

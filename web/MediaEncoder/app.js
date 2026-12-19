@@ -65,9 +65,17 @@ function render() {
                 const use = document.createElement('a');
                 use.className = 'download';
                 use.style.display = 'block';
-                use.textContent = 'Open in Blockify';
+                use.textContent = 'Open';
                 use.href = '/Blockify/?job=' + encodeURIComponent(job.id) + '&name=' + encodeURIComponent(job.output_name);
-                use.addEventListener('click', event => event.stopPropagation());
+                use.addEventListener('click', event => {
+                    event.stopPropagation();
+                    let native = false;
+                    try { native = window.top.CINTERFORGE_DESKTOP_HOST === true; } catch (_) {}
+                    if (!native) return;
+                    event.preventDefault();
+                    sessionStorage.setItem('cfconverter.selectedAsset.v1',JSON.stringify({provider:'Converter',id:job.id,title:job.output_name,converted:true}));
+                    location.href = '/assets-library/asset?candidate=1';
+                });
                 output.append(use);
             }
         } else output.textContent = job.output_name || "—";

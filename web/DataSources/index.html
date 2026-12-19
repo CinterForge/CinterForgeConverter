@@ -46,7 +46,9 @@ results.addEventListener('click', event => {
   const candidate = blockifyCandidates[Number(use.dataset.index)];
   if (!candidate) return;
   sessionStorage.setItem('cfconverter.selectedAsset.v1', JSON.stringify(candidate));
-  location.href = '/Blockify/';
+  let native = false;
+  try { native = window.top.CINTERFORGE_DESKTOP_HOST === true; } catch (_) {}
+  location.href = native ? '/assets-library/asset?candidate=1' : '/Blockify/';
 });
 function safeExternal(value){
   const raw=String(value||'').trim();
@@ -61,7 +63,7 @@ function wireAudioPreviews(){document.querySelectorAll('.result-play').forEach(b
 form.addEventListener('submit' ,async(event)=>{event.preventDefault();const q=input.value.trim();if(!q)return;status.textContent='Searching prepared data sources…';results.innerHTML='';blockifyCandidates=[];try{const response=await fetch('/creative-suite/media-encoder/api/search?q='+encodeURIComponent(q));const data=await response.json();if(!response.ok)throw new Error(data.error||response.statusText);let count=0;results.innerHTML=data.sources.map(group=>{count+=group.results.length;const items=group.results.map(item=>{const safeHref=safeExternal(item.source_url);const href=safeHref?` href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer"`:'';const thumbnailUrl=browserMediaUrl(item.thumbnail_url);const audioUrl=browserMediaUrl(item.audio_url);const isAudio=String(item.mime_type||'').startsWith('audio')||['kenney','incompetech'].includes(String(group.provider||'').toLowerCase());const thumb=isAudio?`<button type="button" class="result-play" data-audio="${esc(audioUrl)}" aria-label="Play audio preview" title="${audioUrl?'Play preview':'No MP3 preview available'}">▶</button>`:(thumbnailUrl?`<img class="result-thumb" src="${esc(thumbnailUrl)}" alt="" loading="lazy" onerror="this.outerHTML='<div class=&quot;result-thumb-empty&quot;>No preview</div>'">`:`<div class="result-thumb-empty">No preview</div>`);const isModel=String(item.mime_type||'').startsWith('model/') || ['model','models','character'].includes(String(item.kind||'').toLowerCase());
 const index=blockifyCandidates.length;
 if(isModel)blockifyCandidates.push({...item,provider:group.provider});
-return `<div class="result">${thumb}<div class="result-copy"><div class="result-title">${esc(item.title)}</div><div class="result-meta">${esc(item.license)}${item.creator?' · '+esc(item.creator):''}</div>${safeHref?`<a href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer">Open source</a>`:''}${isModel?`<button type="button" class="result-blockify" data-index="${index}">Use in Blockify</button>`:''}</div></div>`}).join('');return `<div class="result-group"><h3>${esc(group.provider)}</h3>${group.error?`<div class="result-error">${esc(group.error)}</div>`:`<div class="result-list">${items||'<span>No matches</span>'}</div>`}</div>`}).join('');status.textContent=`${count} displayed matches for “${q}”`;wireAudioPreviews(); }catch(error){status.textContent='Search server unavailable: '+error.message;}});
+return `<div class="result">${thumb}<div class="result-copy"><div class="result-title">${esc(item.title)}</div><div class="result-meta">${esc(item.license)}${item.creator?' · '+esc(item.creator):''}</div>${safeHref?`<a href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer">Open source</a>`:''}${isModel?`<button type="button" class="result-blockify" data-index="${index}">Open</button>`:''}</div></div>`}).join('');return `<div class="result-group"><h3>${esc(group.provider)}</h3>${group.error?`<div class="result-error">${esc(group.error)}</div>`:`<div class="result-list">${items||'<span>No matches</span>'}</div>`}</div>`}).join('');status.textContent=`${count} displayed matches for “${q}”`;wireAudioPreviews(); }catch(error){status.textContent='Search server unavailable: '+error.message;}});
 </script><script>
 const databaseButtons=[...document.querySelectorAll('.database-action')];
 for (const button of databaseButtons) {

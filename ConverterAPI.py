@@ -11,6 +11,7 @@ from __future__ import annotations
 from contextlib import closing
 from io import BytesIO
 import base64
+import gzip
 import hashlib
 import zipfile
 from urllib.parse import urlsplit
@@ -28,6 +29,7 @@ import subprocess
 import threading
 import time
 from urllib.parse import unquote, parse_qs
+from urllib.request import Request, HTTPRedirectHandler, build_opener
 from uuid import uuid4
 
 KEY = 'cfconverter'
@@ -39,6 +41,15 @@ PRESETS = {'h264': '.mp4', 'h265': '.mp4', 'webm': '.webm', 'prores': '.mov',
            'obj': '.obj', 'dae': '.dae', 'stl': '.stl', 'ply': '.ply', 'glb': '.glb'}
 LOCK = threading.RLock()
 RUNNING: dict[str, subprocess.Popen] = {}
+# The private Converter owner uses only the Python standard library at runtime.
+# Objaverse's SDK is a producer dependency, not part of Terminal's bootstrap.
+OBJAVERSE_PREVIEWS: dict[str, dict] = {}
+OBJAVERSE_BASE = 'https://huggingface.co/datasets/allenai/objaverse/resolve/'
+# Published Objaverse v1 UID-to-GLB map (HF revision and LFS SHA-256).
+OBJAVERSE_PATHS_REVISION = '898361cfae852fdb13e7cc50f93f3236f88827c6'
+OBJAVERSE_PATHS_SHA256 = 'db88ff78942613f10566ec4723fb8b8f558c37ffe8e78a8fc5428a20b93886a0'
+OBJAVERSE_PATHS_LIMIT = 32 * 1024 * 1024
+OBJAVERSE_PATHS_LOCK = threading.Lock()
 SEARCH_SCHEMA = 'cinterforge.cfconverter.search.v2'
 SEARCH_RELATIVE = Path('Databases/ConverterSearch/converter_search.db')
 MAX_DRAFT_UPLOAD = 32 * 1024 * 1024
@@ -442,6 +453,179 @@ def _search_results(environ: dict, query: str, provider: str, limit: int) -> dic
                                         for name in wanted]}
 
 
+def _objaverse_catalog_model(environ: dict, uid: str) -> dict:
+    if not re.fullmatch(r'[0-9a-f]{32}', uid):
+        raise ValueError('Invalid Objaverse model ID')
+    with closing(_search_connection(environ)) as connection:
+        rows = connection.execute("""SELECT a.title,a.license,a.creator,
+                   sb.prefix AS source_prefix,a.source_tail
+              FROM assets a JOIN providers p ON p.id=a.provider
+              LEFT JOIN url_bases sb ON sb.id=a.source_base
+             WHERE p.name='objaverse' AND a.asset_id=? AND a.kind='model'""", (uid,)).fetchall()
+    if len(rows) != 1:
+        raise FileNotFoundError('Objaverse model not found in the prepared catalog')
+    row = rows[0]
+    license_name = str(row['license'] or '').strip().lower()
+    if license_name not in ('by', 'cc0'):
+        raise ValueError('Objaverse model license is not allowed: '+(license_name or 'unknown'))
+    creator = str(row['creator'] or '')
+    if license_name == 'by' and not creator.strip():
+        raise ValueError('CC BY model has no catalog attribution')
+    source = (row['source_prefix'] or '') + (row['source_tail'] or '')
+    if urlsplit(source).scheme not in ('https','http'):
+        source = ''
+    return {'provider':'objaverse','asset_id':uid,'creator':creator,
+            'license':license_name,'source_url':source,
+            'title':str(row['title'] or uid)}
+
+
+def _objaverse_glb_bytes(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file() or not 12 <= path.stat().st_size <= MAX_UPLOAD:
+        raise ValueError('Objaverse GLB missing or exceeds the 128 MiB preview limit')
+    with path.open('rb') as stream:
+        data = stream.read(MAX_UPLOAD + 1)
+    if (len(data) > MAX_UPLOAD or data[:4] != b'glTF' or
+            int.from_bytes(data[4:8], 'little') != 2 or
+            int.from_bytes(data[8:12], 'little') != len(data)):
+        raise ValueError('Objaverse did not return a complete GLB v2 model')
+    return data
+
+
+class _ObjaverseHTTPSRedirect(HTTPRedirectHandler):
+    """Follow the provider's signed CDN redirects without downgrading TLS."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme != 'https':
+            raise ValueError('Objaverse download refused an insecure redirect')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _objaverse_download(url: str, destination: Path, limit: int, verify, progress) -> None:
+    """Bound, validate and atomically commit provider bytes; no runtime pip."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(destination.name + '.' + uuid4().hex + '.part')
+    try:
+        request = Request(url, headers={'User-Agent': 'CinterForgeConverter/2026',
+                                        'Accept-Encoding': 'identity'})
+        opener = build_opener(_ObjaverseHTTPSRedirect())
+        started = time.monotonic()
+        with opener.open(request, timeout=60) as response, temporary.open('xb') as output:
+            length = int(response.headers.get('Content-Length') or 0)
+            if length < 0 or length > limit:
+                raise ValueError('Objaverse download exceeds size limit')
+            received = 0
+            while True:
+                chunk = response.read(min(256 * 1024, limit - received + 1))
+                if not chunk:
+                    break
+                received += len(chunk)
+                if received > limit:
+                    raise ValueError('Objaverse download exceeds size limit')
+                if time.monotonic() - started > 300:
+                    raise TimeoutError('Objaverse download exceeded five minutes')
+                output.write(chunk)
+                progress(received, length)
+            if length and received != length:
+                raise ValueError('Incomplete Objaverse download')
+        verify(temporary)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _objaverse_verify_paths(path: Path) -> None:
+    if path.is_symlink() or not path.is_file() or not 1 <= path.stat().st_size <= OBJAVERSE_PATHS_LIMIT:
+        raise ValueError('Invalid Objaverse object path index')
+    with path.open('rb') as source:
+        if hashlib.file_digest(source, 'sha256').hexdigest() != OBJAVERSE_PATHS_SHA256:
+            raise ValueError('Objaverse object path index SHA-256 mismatch')
+
+
+def _objaverse_model_path(cache: Path, uid: str, progress) -> str:
+    # The public catalog provides a Sketchfab viewer URL, not GLB bytes.
+    # Resolve the UID with the same official v1 mapping used by the SDK.
+    index = cache / 'object-paths.json.gz'
+    with OBJAVERSE_PATHS_LOCK:
+        try:
+            _objaverse_verify_paths(index)
+        except (OSError, ValueError):
+            _objaverse_download(OBJAVERSE_BASE + OBJAVERSE_PATHS_REVISION + '/object-paths.json.gz',
+                                index, OBJAVERSE_PATHS_LIMIT, _objaverse_verify_paths, progress)
+        with gzip.open(index, 'rb') as stream:
+            limit = 128 * 1024 * 1024
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError('Objaverse object path index expands beyond size limit')
+        paths = json.loads(raw)
+        if not isinstance(paths, dict):
+            raise ValueError('Invalid Objaverse object path index')
+        path = paths.get(uid)
+    if not path:
+        raise FileNotFoundError('Objaverse model is absent from the v1 object path index')
+    if not isinstance(path, str) or not re.fullmatch(r'glbs/[0-9]{3}-[0-9]{3}/' + re.escape(uid) + r'\.glb', path):
+        raise ValueError('Invalid Objaverse GLB path in provider index')
+    return path
+
+
+def _objaverse_preview_worker(uid: str, record: dict, cache: Path) -> None:
+    def progress(phase):
+        def update(received, total):
+            with LOCK:
+                size = f'{received / 1048576:.1f} MiB'
+                if total:
+                    size += f' / {total / 1048576:.1f} MiB'
+                record.update(message=f'{phase}: {size}', received=received, total=total)
+        return update
+
+    try:
+        model_path = _objaverse_model_path(cache, uid, progress('Resolving Objaverse index'))
+        path = cache / (uid + '.glb')
+        with LOCK:
+            record.update(message='Downloading Objaverse model…', received=0, total=0)
+        # Fetch the model from the current dataset (not an old snapshot of model
+        # bytes), so upstream removals surface as an actual HTTP failure.
+        _objaverse_download(OBJAVERSE_BASE + 'main/' + model_path, path, MAX_UPLOAD,
+                            _objaverse_glb_bytes, progress('Downloading Objaverse model'))
+        data = _objaverse_glb_bytes(path)
+        with LOCK:
+            record.update(state='ready', path=path, sha256=hashlib.sha256(data).hexdigest(), size=len(data),
+                          message='Objaverse model ready')
+    except Exception as error:
+        with LOCK:
+            record.update(state='failed', message=f'{type(error).__name__}: {error}'[:500])
+
+
+def _objaverse_preview(environ: dict, uid: str, action: str) -> dict | bytes:
+    if action == 'start':
+        metadata = _objaverse_catalog_model(environ, uid)
+        with LOCK:
+            record = OBJAVERSE_PREVIEWS.get(uid)
+            if record is None or record['state'] == 'failed':
+                record = {'state':'downloading','message':'Acquiring model from Objaverse…', 'metadata':metadata,
+                          'filename':_safe_name(metadata['title'])[:120]+'.glb'}
+                OBJAVERSE_PREVIEWS[uid] = record
+                threading.Thread(target=_objaverse_preview_worker,
+                                 args=(uid, record, _storage(environ) / 'Objaverse'), daemon=True).start()
+    with LOCK:
+        record = OBJAVERSE_PREVIEWS.get(uid)
+        if record is None:
+            raise FileNotFoundError('Objaverse preview not requested')
+        record = dict(record)
+    if action == 'model':
+        if record['state'] != 'ready':
+            raise RuntimeError(record['message'])
+        try:
+            data = _objaverse_glb_bytes(record['path'])
+            if hashlib.sha256(data).hexdigest() != record['sha256']:
+                raise ValueError('Cached Objaverse model changed')
+        except (OSError, ValueError) as error:
+            with LOCK:
+                if OBJAVERSE_PREVIEWS.get(uid, {}).get('sha256') == record['sha256']:
+                    OBJAVERSE_PREVIEWS[uid].update(state='failed', message=str(error))
+            raise RuntimeError('Cached Objaverse model unavailable; retry preview') from error
+        return data
+    return {key:value for key,value in record.items() if key != 'path'}
+
+
 def _search_preview(environ: dict, number: int) -> bytes:
     with closing(_search_connection(environ)) as connection:
         row = connection.execute("""SELECT s.deflated FROM svg_payloads s
@@ -748,6 +932,12 @@ def application(environ, start_response):
             except ValueError:
                 raise ValueError('Invalid search limit')
             return _reply(start_response, 200, _search_results(environ, query, source, limit), method=method)
+        provider_model = re.fullmatch(r'/search/objaverse/([0-9a-f]{32})/(start|status|model)', sub)
+        if provider_model:
+            uid, action = provider_model.groups()
+            if (action == 'start' and method == 'POST') or (action != 'start' and method in ('GET','HEAD')):
+                result = _objaverse_preview(environ, uid, action)
+                return _reply(start_response, 200, result, binary=action=='model', method=method)
         preview = re.fullmatch(r'/search/preview/([1-9][0-9]*)', sub)
         if method in ('GET', 'HEAD') and preview:
             content = _search_preview(environ, int(preview.group(1)))

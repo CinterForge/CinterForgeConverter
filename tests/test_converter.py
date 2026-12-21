@@ -787,6 +787,109 @@ class ConverterTests(unittest.TestCase):
             self.assertEqual(archive.namelist(), ['ConverterSearch/converter_search.db', 'ConverterSearch/manifest.json'])
             self.assertIn('converter_search.db', archive.namelist()[0])
 
+    def test_objaverse_open_acquires_verified_catalog_model(self):
+        import ConverterAPI as owner
+        import gzip
+        import struct
+        import time
+        self.prepare_search_indexes()
+        uid = 'a' * 32
+        source = self.builds / 'Databases' / SEARCH_SOURCES['objaverse']
+        with sqlite3.connect(source) as db:
+            db.execute("UPDATE assets SET uid=? WHERE uid='ob-one'", (uid,))
+        build_search(self.builds)
+        model = self.root / 'fixture.glb'
+        payload = b'{"asset":{"version":"2.0"}}'
+        payload += b' ' * (-len(payload) % 4)
+        model.write_bytes(struct.pack('<4sII', b'glTF', 2, 20+len(payload)) + struct.pack('<I4s', len(payload), b'JSON') + payload)
+        base = '/creative-suite/media-encoder/api/search/objaverse/'
+        relative = 'glbs/000-000/'+uid+'.glb'
+        index_bytes = gzip.compress(json.dumps({uid: relative}).encode())
+        index_url = owner.OBJAVERSE_BASE+owner.OBJAVERSE_PATHS_REVISION+'/object-paths.json.gz'
+        model_url = owner.OBJAVERSE_BASE+'main/'+relative
+        requests = []
+        responses = {index_url:index_bytes, model_url:model.read_bytes()}
+
+        class Response(BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.headers = {'Content-Length':str(len(data))}
+
+        def open_request(request, timeout):
+            requests.append(request.full_url)
+            return Response(responses[request.full_url])
+
+        def start_and_poll():
+            status, _, body = wsgi(base+uid+'/start', method='POST', body=b'{}', content_type='application/json', builds=self.builds)
+            self.assertEqual(status, 200, body)
+            for _ in range(200):
+                status, _, body = wsgi(base+uid+'/status', builds=self.builds)
+                self.assertEqual(status, 200, body)
+                receipt = json.loads(body)
+                if receipt['state'] != 'downloading':
+                    return receipt
+                time.sleep(.01)
+            self.fail('Objaverse worker did not finish')
+
+        # Exercise the actual downloader and mapping parser with the SDK
+        # explicitly unavailable, just as in the shipped stdlib bootstrap.
+        with patch.dict(sys.modules, {'objaverse': None}), patch.dict(owner.OBJAVERSE_PREVIEWS, clear=True), \
+                patch.object(owner, 'OBJAVERSE_PATHS_SHA256', hashlib.sha256(index_bytes).hexdigest()), \
+                patch.object(owner, 'build_opener') as opener:
+            opener.return_value.open.side_effect = open_request
+            receipt = start_and_poll()
+            self.assertEqual(receipt['state'], 'ready', receipt)
+            self.assertEqual(receipt['sha256'], hashlib.sha256(model.read_bytes()).hexdigest())
+            self.assertEqual(receipt['metadata']['creator'], 'Author')
+            self.assertEqual(requests, [index_url,model_url])
+            status, _, body = wsgi(base+uid+'/model', builds=self.builds)
+            self.assertEqual((status,body), (200,model.read_bytes()))
+            self.assertEqual(start_and_poll()['state'], 'ready')
+            self.assertEqual(requests, [index_url,model_url])
+            status, _, body = wsgi(base+'b'*32+'/start', method='POST', body=b'{}', content_type='application/json', builds=self.builds)
+            self.assertEqual(status, 404, body)
+            # A changed cached model marks the receipt failed and retry uses
+            # the verified index, not another download of the full map.
+            cached = owner.OBJAVERSE_PREVIEWS[uid]['path']
+            cached.write_bytes(b'broken')
+            status, _, _ = wsgi(base+uid+'/model', builds=self.builds)
+            self.assertNotEqual(status, 200)
+            responses[model_url] = b'not a GLB'
+            self.assertEqual(start_and_poll()['state'], 'failed')
+            self.assertFalse(list(cached.parent.glob('*.part')))
+            responses[model_url] = model.read_bytes()
+            self.assertEqual(start_and_poll()['state'], 'ready')
+            self.assertEqual(requests, [index_url,model_url,model_url,model_url])
+
+    def test_objaverse_rejects_invalid_index_and_paths(self):
+        import ConverterAPI as owner
+        import gzip
+        uid = 'a'*32
+        cache = self.root / 'objaverse'
+        cache.mkdir()
+        index = cache / 'object-paths.json.gz'
+        for value in ('https://example.org/model.glb', 'glbs/000-000/'+'b'*32+'.glb', '../'+uid+'.glb'):
+            data = gzip.compress(json.dumps({uid:value}).encode())
+            index.write_bytes(data)
+            with patch.object(owner, 'OBJAVERSE_PATHS_SHA256', hashlib.sha256(data).hexdigest()):
+                with self.assertRaisesRegex(ValueError, 'Invalid Objaverse GLB path'):
+                    owner._objaverse_model_path(cache, uid, lambda *args:None)
+        with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+            owner._objaverse_verify_paths(index)
+
+    def test_objaverse_download_size_limit_and_atomic_cleanup(self):
+        import ConverterAPI as owner
+        path = self.root / 'model.glb'
+        path.write_bytes(b'previous valid file')
+        class Response(BytesIO):
+            headers = {}  # chunked response without advertised length
+        with patch.object(owner, 'build_opener') as opener:
+            opener.return_value.open.return_value = Response(b'x'*17)
+            with self.assertRaisesRegex(ValueError, 'exceeds size limit'):
+                owner._objaverse_download(owner.OBJAVERSE_BASE+'fixture', path, 16, lambda p:None, lambda *args:None)
+        self.assertEqual(path.read_bytes(), b'previous valid file')
+        self.assertFalse(list(path.parent.glob('*.part')))
+
     def test_search_missing_provider_does_not_replace_good_database(self):
         source = self.prepare_search_indexes()
         database = build_search(self.builds)

@@ -71,6 +71,7 @@ class Handler(SimpleHTTPRequestHandler):
             'HTTP_ORIGIN':self.headers.get('Origin',''),
             'wsgi.input':self.rfile,
             'cfconverter.builds_root':str(self.server.builds),
+            'cfconverter.asset_root':str(self.server.asset_root),
         })
         try:
             payload=b''.join(application(environ,respond))
@@ -150,7 +151,7 @@ class Handler(SimpleHTTPRequestHandler):
         if ('\\' in relative or '\x00' in relative or not relative
                 or relative.startswith('/') or any(part in ('..', '.') for part in PurePosixPath(relative).parts)):
             self.send_error(403, 'Invalid asset path'); return
-        root = (self.server.builds / 'Assets').resolve()
+        root = self.server.asset_root
         path = root / relative
         try:
             target = path.resolve(strict=True)
@@ -170,8 +171,9 @@ class Handler(SimpleHTTPRequestHandler):
         if method == 'GET':
             try:
                 from api.asset_gallery import generate
-                generate(self.server.builds)
-            except (OSError, ValueError, RuntimeError) as error:
+                generate(self.server.builds, asset_root=self.server.asset_root)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, ImportError, SyntaxError) as error:
+                print(f'[Converter] Gallery generation failed: {error}', file=sys.stderr, flush=True)
                 self.send_error(503, 'Gallery generation failed: ' + str(error)[:160]); return
         self.send_response(303)
         self.send_header('Location', '/assets/AssetGallery.html')
@@ -218,7 +220,7 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def serve(frontend:Path,builds:Path,port:int=0,cli:Path|None=None)->Server:
+def serve(frontend:Path,builds:Path,port:int=0,cli:Path|None=None, *, asset_root:Path|None=None)->Server:
     frontend=frontend.resolve(strict=True)
     builds=builds.resolve()
     if not frontend.is_dir() or not (frontend/'index.html').is_file():
@@ -231,6 +233,7 @@ def serve(frontend:Path,builds:Path,port:int=0,cli:Path|None=None)->Server:
     server=Server(('127.0.0.1',port),Handler)
     server.frontend=frontend
     server.builds=builds
+    server.asset_root = (asset_root if asset_root is not None else builds / 'Assets').resolve()
     return server
 
 
@@ -239,13 +242,14 @@ def main()->int:
     parser.add_argument('--frontend',required=True,type=Path)
     parser.add_argument('--builds',required=True,type=Path)
     parser.add_argument('--cli',type=Path)
+    parser.add_argument('--assets-root',type=Path,help='Existing user Assets library; does not change the build output root')
     parser.add_argument('--port',type=int,default=0)
     parser.add_argument('--owner-stdin', action='store_true', help='Private application-owned session')
     args=parser.parse_args()
     grant = sys.stdin.readline().strip() if args.owner_stdin else ''
     if args.owner_stdin and len(grant) < 32:
         raise RuntimeError('Missing Converter owner grant')
-    with serve(args.frontend,args.builds,args.port,args.cli) as server:
+    with serve(args.frontend,args.builds,args.port,args.cli,asset_root=args.assets_root) as server:
         server.owner_grant = grant
         if args.owner_stdin:
             def watch_owner():

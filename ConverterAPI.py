@@ -949,7 +949,8 @@ def application(environ, start_response):
             if not builds:
                 raise RuntimeError('Gallery refresh needs the designated Builds root')
             from api.asset_gallery import generate
-            return _reply(start_response, 200, {'ok': True, **generate(Path(builds)),
+            asset_root = environ.get('cfconverter.asset_root')
+            return _reply(start_response, 200, {'ok': True, **generate(Path(builds), asset_root=Path(asset_root) if asset_root else None),
                                                   'open': '/asset-gallery'}, method=method)
         if method == 'POST' and sub == '/blockify/draft':
             return _reply(start_response, 201, _create_draft(environ), method=method)

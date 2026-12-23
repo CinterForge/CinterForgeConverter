@@ -15,10 +15,12 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import sys
+import threading
 from urllib.parse import quote
 
 REPO = Path(__file__).resolve().parents[1]
 VIEWER_FILES = ("babylon.js", "babylonjs.loaders.min.js")
+_GENERATION_LOCK = threading.Lock()
 
 
 def _viewer_scripts(builds: Path, library: Path) -> tuple[str, str]:
@@ -77,6 +79,19 @@ def _card(manifest: dict, folder: Path, library: Path) -> str:
     block = blocks[0][1] if blocks else {}
     if not isinstance(solid, dict):
         raise ValueError(f"Invalid solid representation: {folder / 'manifest.json'}")
+    # Saved UCI assets can precede Blockify and contain source versions only.
+    # Use the existing version contract; never invent a model or thumbnail.
+    if not reps and isinstance(manifest.get("versions"), list):
+        versions = [v for v in manifest["versions"] if isinstance(v, dict)]
+        preferred = str(manifest.get("default_version") or manifest.get("last_viewed") or "")
+        versions.sort(key=lambda v: v.get("file") != preferred)
+        for version in versions:
+            name = version.get("file")
+            if isinstance(name, str) and Path(name).suffix.casefold() in (".glb", ".gltf"):
+                url = _asset_url(folder, library, name)
+                if url and (folder / name).is_file():
+                    solid = {"model": name, "thumbnail": version.get("thumbnail_file")}
+                    break
     solid_model = _asset_url(folder, library, solid.get("model"))
     block_model = _asset_url(folder, library, block.get("model"))
     solid_thumb = _asset_url(folder, library, solid.get("thumbnail"))
@@ -86,11 +101,13 @@ def _card(manifest: dict, folder: Path, library: Path) -> str:
     uci = str(manifest.get("uci") or folder.name)
     shown = escape(name)
     attr = lambda s: escape(s, quote=True)
+    # Avoid nested escaped f-string expressions: supported Python starts at 3.11.
+    preview = f'<img loading="lazy" src="{attr(thumbnail)}" alt="{attr(name)}">' if thumbnail else "No preview"
     return (
         f'<article class="asset" data-name="{attr(name)}">'
         f'<button class="thumb" data-model="{attr(block_model or solid_model)}" data-title="{attr(name)}" '
         f'{"disabled" if not (block_model or solid_model) else ""}>'
-        f'{f"<img loading=\"lazy\" src=\"{attr(thumbnail)}\" alt=\"{attr(name)}\">" if thumbnail else "No preview"}'
+        f'{preview}'
         '</button><div class="meta">'
         f'<strong>{shown}</strong><small>{escape(uci)}</small>'
         '<div class="actions">'
@@ -146,23 +163,32 @@ document.getElementById('filter').addEventListener('input',e=>{const s=e.target.
 '''
 
 
-def generate(builds: Path) -> dict:
+def generate(builds: Path, *, asset_root: Path | None = None) -> dict:
+    # The threaded owner and refresh API can request the same shared output.
+    with _GENERATION_LOCK:
+        return _generate(builds, asset_root=asset_root)
+
+
+def _generate(builds: Path, *, asset_root: Path | None = None) -> dict:
     builds = Path(builds).expanduser().resolve()
-    library = builds / "Assets"
+    library = Path(asset_root).expanduser().resolve() if asset_root is not None else builds / "Assets"
     if not library.is_dir():
         raise FileNotFoundError(f"Canonical shared assets library missing: {library}")
     cards = []
-    manifests = sorted(library.glob("*/CINTERASST*/manifest.json"), key=lambda path: path.as_posix().casefold())
+    manifests = sorted(library.glob("**/CINTERASST*/manifest.json"), key=lambda path: path.as_posix().casefold())
     for source in manifests:
-        if source.is_symlink():
+        if source.is_symlink() or any(p.is_symlink() for p in source.parents if p != library and p.is_relative_to(library)):
             raise ValueError(f"Symlinked asset manifest forbidden: {source}")
         manifest = json.loads(source.read_text(encoding="utf-8"))
         if not isinstance(manifest, dict):
             raise ValueError(f"Invalid gallery asset manifest: {source}")
+        if str(manifest.get("uci") or "").strip() != source.parent.name:
+            print(f"[Converter Asset Gallery] Ignoring mismatched UCI manifest: {source}", file=sys.stderr)
+            continue
         cards.append(_card(manifest, source.parent, library))
     babylon, loaders = _viewer_scripts(builds, library)
     page = (HTML.replace("__COUNT__", str(len(cards)))
-                .replace("__CARDS__", "\n".join(cards))
+                .replace("__CARDS__", "\n".join(cards) or '<p>No saved UCI assets found in the selected Assets library.</p>')
                 .replace("__BABYLON__", escape(babylon, quote=True))
                 .replace("__LOADERS__", escape(loaders, quote=True)))
     output = library / "AssetGallery.html"
@@ -172,6 +198,8 @@ def generate(builds: Path) -> dict:
         os.replace(temp, output)
     finally:
         temp.unlink(missing_ok=True)
+    if not cards:
+        print(f"[Converter Asset Gallery] No saved UCI assets found under {library}", file=sys.stderr, flush=True)
     return {"path": str(output), "assets": len(cards), "viewer": "pinned-local" if babylon.startswith("_viewer/") else "online-cdn"}
 
 
